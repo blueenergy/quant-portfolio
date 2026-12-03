@@ -2785,6 +2785,101 @@ def test_generate_trade_plan_auto_approves_when_auto_shadow_configured():
     assert review["reviewer"] == "system:paper_auto_shadow"
 
 
+def test_generate_trade_plan_auto_approves_when_live_auto_publish_configured():
+    app_db, data_db, cols = _setup_dbs()
+    params = {"top_n": 3, "rebalance_days": 1}
+    first = generate_trade_plan(
+        strategy_template_id="growth_cycle_index_enhanced",
+        base_date="20250102",
+        mode="rebalance",
+        user_id="user-live",
+        params_override=params,
+        app_db=app_db,
+        data_db=data_db,
+        trading_collections=cols,
+    )
+    cols.lineage_controls.docs.append(
+        {
+            "strategy_template_id": "growth_cycle_index_enhanced",
+            "params_hash": first["plan"]["params_hash"],
+            "user_id": "user-live",
+            "execution_venue": "live",
+            "live_execution_mode": "auto_publish",
+            "securities_account_id": "acct-live",
+            "paused": False,
+        }
+    )
+
+    result = generate_trade_plan(
+        strategy_template_id="growth_cycle_index_enhanced",
+        base_date="20250106",
+        mode="rebalance",
+        user_id="user-live",
+        params_override=params,
+        app_db=app_db,
+        data_db=data_db,
+        trading_collections=cols,
+    )
+
+    plan = result["plan"]
+    assert plan["is_rebalance_day"] is True
+    assert plan["status"] == "approved"
+    review = cols.plan_reviews.find_one({"plan_id": plan["plan_id"]})
+    assert review["reviewer"] == "system:live_auto_publish"
+
+
+def test_generate_trade_plan_live_auto_publish_ignores_paper_lineage_and_manual_mode():
+    app_db, data_db, cols = _setup_dbs()
+    params = {"top_n": 3, "rebalance_days": 1}
+    hashes = {}
+    for user_id in ("user-paper", "user-live-manual"):
+        first = generate_trade_plan(
+            strategy_template_id="growth_cycle_index_enhanced",
+            base_date="20250102",
+            mode="rebalance",
+            user_id=user_id,
+            params_override=params,
+            app_db=app_db,
+            data_db=data_db,
+            trading_collections=cols,
+        )
+        hashes[user_id] = first["plan"]["params_hash"]
+    cols.lineage_controls.docs.extend(
+        [
+            {
+                "strategy_template_id": "growth_cycle_index_enhanced",
+                "params_hash": hashes["user-paper"],
+                "user_id": "user-paper",
+                "execution_venue": "paper",
+                "live_execution_mode": "auto_publish",
+                "paused": False,
+            },
+            {
+                "strategy_template_id": "growth_cycle_index_enhanced",
+                "params_hash": hashes["user-live-manual"],
+                "user_id": "user-live-manual",
+                "execution_venue": "live",
+                "live_execution_mode": "manual_review",
+                "paused": False,
+            },
+        ]
+    )
+
+    for user_id in ("user-paper", "user-live-manual"):
+        result = generate_trade_plan(
+            strategy_template_id="growth_cycle_index_enhanced",
+            base_date="20250106",
+            mode="rebalance",
+            user_id=user_id,
+            params_override=params,
+            app_db=app_db,
+            data_db=data_db,
+            trading_collections=cols,
+        )
+        assert result["plan"]["status"] == "needs_review"
+        assert cols.plan_reviews.find_one({"plan_id": result["plan"]["plan_id"]}) is None
+
+
 def test_generate_trade_plan_manual_review_is_default():
     app_db, data_db, cols = _setup_dbs()
 

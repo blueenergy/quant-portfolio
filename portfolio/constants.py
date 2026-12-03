@@ -80,6 +80,10 @@ GROWTH_CYCLE_PARAMETER_SCHEMA: Dict[str, Dict[str, Any]] = {
     # explicitly to skip human review for paper-only shadow runs.
     # Excluded from ``PLAN_PARAM_KEYS`` so Plan B can toggle without forking lineage.
     "paper_execution_mode": {"type": "enum", "options": ["auto_shadow", "manual_review"], "nullable": True},
+    # Live rebalance approval/publish policy. Default ``manual_review``; set
+    # ``auto_publish`` on the lineage controls to let the scheduler approve and
+    # publish on rebalance days. Operational toggle, excluded from lineage keys.
+    "live_execution_mode": {"type": "enum", "options": ["auto_publish", "manual_review"], "nullable": True},
     # Optional position sizing: scale per-symbol target notional by target_vol / stock_vol.
     # Excluded from ``PLAN_PARAM_KEYS`` (operational toggle, not lineage fork).
     "volatility_position_scaling_enabled": {"type": "boolean"},
@@ -96,7 +100,19 @@ PAPER_EXECUTION_MODE_MANUAL_REVIEW = "manual_review"
 PAPER_EXECUTION_MODES = (PAPER_EXECUTION_MODE_AUTO_SHADOW, PAPER_EXECUTION_MODE_MANUAL_REVIEW)
 
 
+LIVE_EXECUTION_MODE_AUTO_PUBLISH = "auto_publish"
+
+
+LIVE_EXECUTION_MODE_MANUAL_REVIEW = "manual_review"
+
+
+LIVE_EXECUTION_MODES = (LIVE_EXECUTION_MODE_AUTO_PUBLISH, LIVE_EXECUTION_MODE_MANUAL_REVIEW)
+
+
 AUTO_PAPER_APPROVE_REVIEWER = "system:paper_auto_shadow"
+
+
+AUTO_LIVE_APPROVE_REVIEWER = "system:live_auto_publish"
 
 
 UNIQUE_STRATEGY_PLAN_STATUSES = [

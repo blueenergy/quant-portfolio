@@ -12,7 +12,10 @@ from pymongo import DESCENDING
 
 from portfolio.calendar import next_trading_date, normalize_date
 from portfolio.constants import (
+    AUTO_LIVE_APPROVE_REVIEWER,
     AUTO_PAPER_APPROVE_REVIEWER,
+    LIVE_EXECUTION_MODE_AUTO_PUBLISH,
+    LIVE_EXECUTION_MODE_MANUAL_REVIEW,
     PAPER_EXECUTION_MODE_AUTO_SHADOW,
     PAPER_EXECUTION_MODE_MANUAL_REVIEW,
     RECORD_KIND_TRADE_PLAN,
@@ -793,6 +796,17 @@ def generate_trailing_stop_sell_plan(
 
     paper_execution_mode = str(config.get("paper_execution_mode") or PAPER_EXECUTION_MODE_MANUAL_REVIEW)
     auto_shadow = paper_execution_mode == PAPER_EXECUTION_MODE_AUTO_SHADOW
+    control = get_lineage_control(collections, strategy_template_id, params_hash, user_id)
+    live_execution_mode = str(
+        control.get("live_execution_mode")
+        or config.get("live_execution_mode")
+        or LIVE_EXECUTION_MODE_MANUAL_REVIEW
+    )
+    live_auto_publish = (
+        str(control.get("execution_venue") or "") == "live"
+        and not bool(control.get("paused"))
+        and live_execution_mode == LIVE_EXECUTION_MODE_AUTO_PUBLISH
+    )
     plan_doc = {
         "plan_id": plan_id,
         "strategy_template_id": strategy_template_id,
@@ -811,6 +825,7 @@ def generate_trailing_stop_sell_plan(
         "executable": True,
         "non_executable_reason": None,
         "paper_execution_mode": paper_execution_mode,
+        "live_execution_mode": live_execution_mode,
         # Insert as non-executable first so a crash between plan/items writes cannot
         # leave an approved empty sell plan that later retries would reuse.
         "status": "generated",
@@ -835,13 +850,16 @@ def generate_trailing_stop_sell_plan(
     collections.trade_plans.insert_one(plan_doc)
     try:
         collections.trade_plan_items.insert_many(items)
-        final_status = "approved" if auto_shadow else "needs_review"
+        final_status = "approved" if (auto_shadow or live_auto_publish) else "needs_review"
         status_update: Dict[str, Any] = {
             "status": final_status,
             "updated_at": datetime.utcnow(),
         }
         if auto_shadow:
             status_update["reviewer"] = AUTO_PAPER_APPROVE_REVIEWER
+            status_update["approved_at"] = datetime.utcnow()
+        elif live_auto_publish:
+            status_update["reviewer"] = AUTO_LIVE_APPROVE_REVIEWER
             status_update["approved_at"] = datetime.utcnow()
         collections.trade_plans.update_one({"plan_id": plan_id}, {"$set": status_update})
         plan_doc.update(status_update)

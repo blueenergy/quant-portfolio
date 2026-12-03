@@ -5,6 +5,7 @@ import pytest
 from portfolio.trailing_stop import (
     check_trailing_stop,
     enqueue_trailing_stop_tasks,
+    generate_trailing_stop_sell_plan,
     get_trailing_stop_cycle_exclusions,
     is_trailing_stop_monitor_verbose,
     process_trailing_stop_task,
@@ -203,6 +204,45 @@ def test_run_trailing_stop_monitor_generates_sell_plan_on_trigger():
     items = list(cols.trade_plan_items.find({"plan_id": result["sell_plan_id"]}))
     assert len(items) == 1
     assert items[0]["delta_shares"] == -100
+
+
+def test_trailing_stop_auto_approves_for_live_auto_publish_lineage():
+    app_db, data_db, cols = _setup_dbs()
+    symbol = "TS-LIVE"
+    data_db["volume_price"].docs.append(
+        {"symbol": symbol, "trade_date": "20250106", "high": 20, "close": 19, "open": 19}
+    )
+    cols.lineage_controls.docs.append(
+        {
+            "strategy_template_id": "growth_cycle_index_enhanced",
+            "params_hash": "hash-live",
+            "user_id": "user-live",
+            "execution_venue": "live",
+            "live_execution_mode": "auto_publish",
+            "securities_account_id": "acct-live",
+            "paused": False,
+        }
+    )
+
+    plan = generate_trailing_stop_sell_plan(
+        cols,
+        data_db,
+        run_doc={
+            "base_date": "20250106",
+            "strategy_template_id": "growth_cycle_index_enhanced",
+            "params_hash": "hash-live",
+            "user_id": "user-live",
+            "triggered_symbols": [symbol],
+            "trailing_stop_pct": 0.15,
+        },
+        positions=[{"symbol": symbol, "name": "Stock Live", "shares": 100}],
+        config={"trailing_stop_pct": 0.15},
+    )
+
+    assert plan["plan_type"] == "trailing_stop_sell"
+    assert plan["status"] == "approved"
+    assert plan["reviewer"] == "system:live_auto_publish"
+    assert plan["live_execution_mode"] == "auto_publish"
 
 
 def test_enqueue_trailing_stop_tasks_skips_without_trailing_pct():
