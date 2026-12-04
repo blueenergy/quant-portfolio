@@ -32,7 +32,7 @@ from pymongo import ASCENDING, DESCENDING
 
 from shared.volatility import compute_volatility_features_from_rows, fetch_volume_price_rows
 
-ENGINE_VERSION = "rules-v2"
+ENGINE_VERSION = "rules-v3"
 
 SEVERITY_ORDER = {"none": 0, "low": 1, "medium": 2, "high": 3}
 
@@ -53,6 +53,43 @@ UNLOCK_RATIO_HIGH = 5.0
 # Empty/missing -> the holder-reduction check is a no-op.
 HOLDER_TRADE_COLLECTION = "stk_holdertrade"
 HOLDER_REDUCE_WINDOW_DAYS = 60
+
+# Corporate announcement event stream (quant-data-engine run_corporate_announcement_sync).
+# Announcement-level tags: event_type/direction/importance/ann_date/url.
+CORPORATE_EVENTS_COLLECTION = "corporate_announcements"
+CORPORATE_EVENT_MAX_LOOKBACK_DAYS = 90
+CORPORATE_EVENT_TYPES = (
+    "penalty",
+    "delisting",
+    "restructuring",
+    "earnings_forecast",
+    "litigation",
+    "decrease",
+)
+CORPORATE_EVENT_LABELS = {
+    "penalty": "处罚/立案",
+    "delisting": "退市风险",
+    "restructuring": "资产重组",
+    "earnings_forecast": "业绩预告",
+    "litigation": "诉讼/仲裁",
+    "decrease": "减持",
+}
+CORPORATE_EVENT_LOOKBACKS = {
+    "penalty": 90,
+    "delisting": 90,
+    "restructuring": 90,
+    "earnings_forecast": 60,
+    "litigation": 60,
+    "decrease": 60,
+}
+CORPORATE_EVENT_BASE_SEVERITY = {
+    "penalty": "medium",
+    "delisting": "high",
+    "restructuring": "medium",
+    "earnings_forecast": "medium",
+    "litigation": "medium",
+    "decrease": "low",
+}
 
 # Volatility thresholds (annualized realized vol and ATR as fraction of close).
 VOL_ANNUAL_MEDIUM = 0.60
@@ -524,6 +561,102 @@ def check_holder_reduction(data_db, symbol: str, base_date: str) -> List[RiskFin
     ]
 
 
+def check_corporate_events(data_db, symbol: str, base_date: str) -> List[RiskFinding]:
+    """Recent corporate announcements: penalty, delisting, restructuring, etc.
+
+    Reads the announcement-level event stream produced by
+    ``quant-data-engine`` (``corporate_announcements``).  Keeps one finding per
+    event type so a twelve-document restructuring package does not flood the
+    plan card; the latest/most important document is the evidence.
+    """
+    base = _parse_date(base_date)
+    if base is None:
+        return []
+
+    end = base.strftime("%Y%m%d")
+    window_start = (base - timedelta(days=CORPORATE_EVENT_MAX_LOOKBACK_DAYS)).strftime("%Y%m%d")
+    try:
+        rows = list(
+            data_db[CORPORATE_EVENTS_COLLECTION].find(
+                {
+                    "ts_code": symbol,
+                    "ann_date": {"$gte": window_start, "$lte": end},
+                    "event_type": {"$in": list(CORPORATE_EVENT_TYPES)},
+                    "importance": {"$gte": 3},
+                },
+                {"_id": 0},
+            )
+        )
+    except Exception:
+        return []
+    if not rows:
+        return []
+
+    findings: List[RiskFinding] = []
+    for event_type in CORPORATE_EVENT_TYPES:
+        lookback = CORPORATE_EVENT_LOOKBACKS.get(event_type, 60)
+        cutoff = (base - timedelta(days=lookback)).strftime("%Y%m%d")
+        group = [
+            row
+            for row in rows
+            if str(row.get("event_type") or "") == event_type
+            and str(row.get("ann_date") or "") >= cutoff
+        ]
+        if event_type in ("earnings_forecast", "decrease"):
+            group = [row for row in group if str(row.get("direction") or "") == "利空"]
+        if not group:
+            continue
+
+        group.sort(
+            key=lambda row: (
+                str(row.get("ann_date") or ""),
+                int(_safe_float(row.get("importance")) or 0),
+            ),
+            reverse=True,
+        )
+        latest = group[0]
+        title = str(latest.get("title") or "").strip()
+        label = CORPORATE_EVENT_LABELS[event_type]
+        importance = int(_safe_float(latest.get("importance")) or 0)
+        severity = CORPORATE_EVENT_BASE_SEVERITY[event_type]
+
+        if event_type == "restructuring" and any(word in title for word in ("终止", "失败", "中止")):
+            severity = "high"
+            label = "重组终止/失败"
+        elif event_type == "penalty":
+            if "立案" in title or importance >= 4:
+                severity = "high"
+        elif event_type == "litigation":
+            severity = "medium" if importance >= 4 else "low"
+        elif event_type == "decrease":
+            if "实控人" in title or "控股股东" in title:
+                severity = "medium"
+
+        detail = (
+            f"近{lookback}天出现{len(group)}条{label}公告"
+            f"（最新 {latest.get('ann_date')}）：{title[:80]}"
+        )
+        findings.append(
+            RiskFinding(
+                code=f"corporate_{event_type}",
+                severity=severity,
+                title=f"公告事件：{label}",
+                detail=detail,
+                metrics={
+                    "event_type": event_type,
+                    "label": label,
+                    "count": len(group),
+                    "latest_ann_date": latest.get("ann_date"),
+                    "importance": importance,
+                    "direction": latest.get("direction"),
+                    "url": latest.get("url"),
+                    "announcement_id": latest.get("announcement_id"),
+                },
+            )
+        )
+    return findings
+
+
 def check_high_volatility(data_db, symbol: str, base_date: str) -> List[RiskFinding]:
     """高波动: realized vol / ATR% / historical vol percentile."""
     try:
@@ -633,6 +766,7 @@ CHECKS = (
     ("money_flow", check_distribution_at_highs),
     ("share_float", check_share_unlock),
     (HOLDER_TRADE_COLLECTION, check_holder_reduction),
+    (CORPORATE_EVENTS_COLLECTION, check_corporate_events),
 )
 
 
