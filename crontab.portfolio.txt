@@ -30,7 +30,14 @@
 # paper books the overnight gap that live actually pays for.
 # Idempotent: plans already executed are skipped, so the 18:00-19:59 window
 # retries a late data sync without double-filling.
-*/10 18-19 * * 1-5 cd /app && python tools/apply_approved_paper_plans.py --execute-date $(date +\%Y\%m\%d)
+#
+# 2026-12-11: the window is now strict about the official open. Filling at a
+# previous close is still possible but only in the 21:50 pass, so a day whose
+# bar lands late keeps waiting instead of booking the wrong price at 18:00.
+# Every fallback fill records price_source=latest_close, and a host cron alerts
+# when any such row exists.
+*/10 18-19 * * 1-5 cd /app && python tools/apply_approved_paper_plans.py --no-close-fallback --execute-date $(date +\%Y\%m\%d)
+50 21 * * 1-5 cd /app && python tools/apply_approved_paper_plans.py --execute-date $(date +\%Y\%m\%d)
 
 # Daily paper-trading mark-to-market after EOD market data sync.
 # Writes a daily equity point even on non-rebalance days.

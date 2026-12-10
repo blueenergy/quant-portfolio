@@ -1726,6 +1726,109 @@ def test_apply_approved_paper_plans_falls_back_to_latest_close_when_open_missing
     assert {row["price_trade_date"] for row in executions} == {"20250106"}
 
 
+def test_apply_approved_paper_plans_strict_skips_when_open_not_ready():
+    app_db, data_db, cols = _setup_dbs()
+    result = generate_trade_plan(
+        strategy_template_id="growth_cycle_index_enhanced",
+        base_date="20250106",
+        mode="rebalance",
+        app_db=app_db,
+        data_db=data_db,
+        trading_collections=cols,
+    )
+    plan_id = result["plan"]["plan_id"]
+    data_db["volume_price"].delete_many({"trade_date": "20250107"})
+    approve_plan(cols, plan_id, reviewer="tester", comment="ok")
+
+    applied = apply_approved_paper_plans(
+        execute_date="20250107",
+        trading_collections=cols,
+        data_db=data_db,
+        allow_close_fallback=False,
+    )
+
+    assert applied["applied"] == []
+    assert applied["skipped"][0]["reason"] == "open_price_not_ready"
+    assert cols.trade_plans.find_one({"plan_id": plan_id})["status"] == "approved"
+    assert cols.paper_executions.count_documents({"plan_id": plan_id}) == 0
+
+
+def test_apply_approved_paper_plans_strict_fills_at_open_when_ready():
+    app_db, data_db, cols = _setup_dbs()
+    result = generate_trade_plan(
+        strategy_template_id="growth_cycle_index_enhanced",
+        base_date="20250106",
+        mode="rebalance",
+        app_db=app_db,
+        data_db=data_db,
+        trading_collections=cols,
+    )
+    plan_id = result["plan"]["plan_id"]
+    approve_plan(cols, plan_id, reviewer="tester", comment="ok")
+
+    applied = apply_approved_paper_plans(
+        execute_date="20250107",
+        trading_collections=cols,
+        data_db=data_db,
+        allow_close_fallback=False,
+    )
+
+    assert len(applied["applied"]) == 1
+    executions = list(cols.paper_executions.find({"plan_id": plan_id}))
+    assert executions
+    assert {row["price_source"] for row in executions} == {"open"}
+    assert {row["price_trade_date"] for row in executions} == {"20250107"}
+
+
+def test_apply_paper_trade_plan_strict_raises_without_official_open():
+    app_db, data_db, cols = _setup_dbs()
+    result = generate_trade_plan(
+        strategy_template_id="growth_cycle_index_enhanced",
+        base_date="20250106",
+        mode="rebalance",
+        app_db=app_db,
+        data_db=data_db,
+        trading_collections=cols,
+    )
+    plan_id = result["plan"]["plan_id"]
+    data_db["volume_price"].delete_many({"trade_date": "20250107"})
+    approve_plan(cols, plan_id, reviewer="tester", comment="ok")
+
+    with pytest.raises(ValueError, match="official open"):
+        apply_paper_trade_plan(
+            plan_id=plan_id,
+            trading_collections=cols,
+            data_db=data_db,
+            allow_close_fallback=False,
+        )
+    assert cols.paper_executions.count_documents({"plan_id": plan_id}) == 0
+
+
+def test_latest_prices_strict_does_not_substitute_another_field():
+    class _DataDb(dict):
+        pass
+
+    class _Collection:
+        def __init__(self, docs):
+            self.docs = docs
+
+        def find(self, query, projection=None):
+            return [
+                doc
+                for doc in self.docs
+                if doc.get("trade_date") == query.get("trade_date")
+                and doc.get("symbol") in query.get("symbol", {}).get("$in", [])
+            ]
+
+    data_db = {"volume_price": _Collection([
+        {"symbol": "A", "trade_date": "20250107", "open": None, "close": 10.0},
+        {"symbol": "B", "trade_date": "20250107", "open": 12.0, "close": 11.0},
+    ])}
+
+    assert portfolio_trading.latest_prices(data_db, ["A", "B"], "20250107", "open") == {"A": 10.0, "B": 12.0}
+    assert portfolio_trading.latest_prices(data_db, ["A", "B"], "20250107", "open", strict=True) == {"B": 12.0}
+
+
 def test_apply_approved_paper_plans_skips_when_no_execution_price_exists():
     app_db, data_db, cols = _setup_dbs()
     result = generate_trade_plan(

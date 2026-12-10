@@ -66,6 +66,7 @@ def apply_paper_trade_plan(
     data_db=None,
     force: bool = False,
     execute_date: Optional[str] = None,
+    allow_close_fallback: bool = True,
 ) -> Dict[str, Any]:
     client = None
     if trading_collections is None or data_db is None:
@@ -108,7 +109,20 @@ def apply_paper_trade_plan(
     items = list(cols.trade_plan_items.find({"plan_id": plan_id}, {"_id": 0}).sort("rank", ASCENDING))
     symbols = [item["symbol"] for item in items if item.get("symbol")]
     items_by_symbol = {str(item["symbol"]): item for item in items if item.get("symbol")}
-    prices, price_sources, price_dates = paper_execution_prices(data_db, symbols, execute_date, items_by_symbol)
+    prices, price_sources, price_dates = paper_execution_prices(
+        data_db,
+        symbols,
+        execute_date,
+        items_by_symbol,
+        allow_close_fallback=allow_close_fallback,
+    )
+    if not allow_close_fallback:
+        missing_open = [symbol for symbol in symbols if price_sources.get(symbol) != "open"]
+        if missing_open:
+            raise ValueError(
+                f"Plan {plan_id} has {len(missing_open)} symbols without an official open "
+                f"price on {execute_date}: {', '.join(missing_open[:10])}"
+            )
     executions = []
     partial = False
     now = datetime.utcnow()
@@ -268,6 +282,7 @@ def apply_approved_paper_plans(
     data_db=None,
     force: bool = False,
     limit: Optional[int] = None,
+    allow_close_fallback: bool = True,
 ) -> Dict[str, Any]:
     target_date = normalize_date(execute_date) or business_today_yyyymmdd()
     client = None
@@ -320,19 +335,49 @@ def apply_approved_paper_plans(
         )
         symbols = sorted({item["symbol"] for item in items if item.get("symbol") and int(item.get("delta_shares", 0) or 0) != 0})
         items_by_symbol = {str(item["symbol"]): item for item in items if item.get("symbol")}
-        prices, _, _ = paper_execution_prices(data_db, symbols, target_date, items_by_symbol) if symbols else ({}, {}, {})
+        prices, price_sources, _ = (
+            paper_execution_prices(
+                data_db,
+                symbols,
+                target_date,
+                items_by_symbol,
+                allow_close_fallback=allow_close_fallback,
+            )
+            if symbols
+            else ({}, {}, {})
+        )
         missing = [symbol for symbol in symbols if symbol not in prices]
         if missing:
+            reason = "missing_execution_price"
+            if not allow_close_fallback:
+                # Strict mode waits for the official open rather than filling
+                # at a previous close; later cron ticks retry.
+                reason = "open_price_not_ready"
             skipped.append(
                 {
                     "plan_id": plan_id,
-                    "reason": "missing_execution_price",
+                    "reason": reason,
                     "execute_date": target_date,
                     "missing_count": len(missing),
                     "missing_symbols": missing[:10],
                 }
             )
             continue
+        if not allow_close_fallback:
+            # A price can be present yet still not the official open only if a
+            # caller passed a shared price map; keep the audit honest.
+            not_open = [symbol for symbol in symbols if price_sources.get(symbol) != "open"]
+            if not_open:
+                skipped.append(
+                    {
+                        "plan_id": plan_id,
+                        "reason": "open_price_not_ready",
+                        "execute_date": target_date,
+                        "missing_count": len(not_open),
+                        "missing_symbols": not_open[:10],
+                    }
+                )
+                continue
 
         try:
             applied.append(
@@ -343,6 +388,7 @@ def apply_approved_paper_plans(
                     data_db=data_db,
                     force=force,
                     execute_date=target_date,
+                    allow_close_fallback=allow_close_fallback,
                 )
             )
         except Exception as exc:  # Keep a daemon/cron batch from stopping on one bad plan.

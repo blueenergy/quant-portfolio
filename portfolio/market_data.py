@@ -10,13 +10,30 @@ from pymongo import DESCENDING
 log = logging.getLogger(__name__)
 
 
-def latest_prices(data_db, symbols: Sequence[str], trade_date: str, field: str = "close") -> Dict[str, float]:
+def latest_prices(
+    data_db,
+    symbols: Sequence[str],
+    trade_date: str,
+    field: str = "close",
+    *,
+    strict: bool = False,
+) -> Dict[str, float]:
+    """Prices for one date, per symbol.
+
+    ``strict`` keeps the requested field only. Without it, a missing field
+    falls back to the same row's ``close``/``open``; that is fine for marking,
+    but paper execution must not label a close as an open, so callers that
+    book fills pass ``strict=True``.
+    """
     rows = data_db["volume_price"].find(
         {"symbol": {"$in": list(symbols)}, "trade_date": trade_date}, {"_id": 0, "symbol": 1, field: 1, "close": 1, "open": 1}
     )
     prices: Dict[str, float] = {}
     for row in rows:
-        value = row.get(field) or row.get("close") or row.get("open")
+        if strict:
+            value = row.get(field)
+        else:
+            value = row.get(field) or row.get("close") or row.get("open")
         try:
             numeric = float(value)
         except (TypeError, ValueError):
@@ -83,10 +100,17 @@ def paper_execution_prices(
     symbols: Sequence[str],
     execute_date: str,
     items_by_symbol: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    *,
+    allow_close_fallback: bool = True,
 ) -> Tuple[Dict[str, float], Dict[str, str], Dict[str, str]]:
-    """Execution prices for paper trading: open, else latest close, else estimated."""
+    """Execution prices for paper trading: open, else latest close, else estimated.
+
+    ``allow_close_fallback=False`` stops before the close/estimated steps so a
+    caller that must book at the official open can retry later instead of
+    silently filling at a previous close.
+    """
     unique_symbols = sorted({str(symbol) for symbol in symbols if symbol})
-    open_prices = latest_prices(data_db, unique_symbols, execute_date, "open")
+    open_prices = latest_prices(data_db, unique_symbols, execute_date, "open", strict=True)
     close_prices, close_dates = latest_close_prices_on_or_before(data_db, unique_symbols, execute_date)
     item_map = items_by_symbol or {}
 
@@ -98,6 +122,8 @@ def paper_execution_prices(
             prices[symbol] = open_prices[symbol]
             price_sources[symbol] = "open"
             price_dates[symbol] = execute_date
+        elif not allow_close_fallback:
+            continue
         elif symbol in close_prices:
             prices[symbol] = close_prices[symbol]
             price_sources[symbol] = "latest_close"

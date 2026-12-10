@@ -14,6 +14,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--strategy-template-id", help="Optional strategy template id filter")
     parser.add_argument("--limit", type=int, help="Maximum number of plans to execute")
     parser.add_argument("--force", action="store_true", help="Reapply plans even if executions already exist")
+    parser.add_argument(
+        "--no-close-fallback",
+        action="store_true",
+        help="Only fill at the execute-date open; skip plans whose open bar is not loaded yet",
+    )
     parser.add_argument("--json", action="store_true", help="Print full JSON payload")
     return parser.parse_args()
 
@@ -27,6 +32,7 @@ def main() -> int:
         strategy_template_id=args.strategy_template_id,
         force=args.force,
         limit=args.limit,
+        allow_close_fallback=not args.no_close_fallback,
     )
     print(
         f"Approved paper plans checked: execute_date={result['execute_date']}, "
