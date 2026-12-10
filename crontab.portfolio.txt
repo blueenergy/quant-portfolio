@@ -1,5 +1,13 @@
 # quant-portfolio - portfolio planning and paper-trading cron schedule
 
+# Sleeve construction, migrated from quant-scorer at P3. The quality sleeve is
+# pinned to fm2 and publishes sleeve-quality-lowrisk-v2; dividend keeps its
+# model id and uses PIT hs300. The 23:59 pass runs after the fm2 panel's 23:55
+# safety net.
+5 19 * * 1-5 cd /app && python tools/run_sleeves.py --sleeve quality --factor-version fm2
+10 19 * * 1-5 cd /app && python tools/run_sleeves.py --sleeve dividend
+59 23 * * 1-5 cd /app && python tools/run_sleeves.py --sleeve both
+
 # Auto plan-generation trigger - 19:30 (weekdays only), after scoring completes.
 # Enqueues one auto-mode generation task per subscribed (strategy, params, user)
 # combo. The plan generation worker then decides monitor vs rebalance based on

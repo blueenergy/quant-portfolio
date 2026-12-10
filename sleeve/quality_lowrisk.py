@@ -157,8 +157,9 @@ def run(
     *,
     universe_index: str = UNIVERSE_INDEX,
     factor_version: str = FACTOR_VERSION_FM1,
+    dry_run: bool = False,
 ):
-    """Compute and write the sleeve for ``dates`` (largest ``STEP`` grid)."""
+    """Compute and (unless ``dry_run``) write the sleeve for ``dates``."""
     membership = membership_frame(data_db, universe_index, dates)
     panel = load_panel(app_db, dates, factor_version)
     if panel.empty or membership.empty:
@@ -174,6 +175,8 @@ def run(
         if top is None:
             continue
         docs.append(record_of(date, pool, top, ranked=ranked, factor_version=factor_version))
+    if dry_run:
+        return {"n": 0, "dry_run": True, "would_write": len(docs)}, docs
     return write(app_db, docs), docs
 
 

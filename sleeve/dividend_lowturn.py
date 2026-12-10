@@ -93,7 +93,13 @@ def record_of(date: str, candidates: pd.DataFrame, top: pd.DataFrame) -> dict:
     }
 
 
-def run(app_db: Any, data_db: Any, dates: Sequence[str]):
+def run(
+    app_db: Any,
+    data_db: Any,
+    dates: Sequence[str],
+    *,
+    dry_run: bool = False,
+):
     docs = []
     for date in dates:
         members = load_pit_members(data_db, UNIVERSE_INDEX, date)
@@ -101,7 +107,8 @@ def run(app_db: Any, data_db: Any, dates: Sequence[str]):
         if top is None:
             continue
         doc = record_of(date, candidates, top)
-        app_db[COLLECTION].update_one({"_id": doc["_id"]}, {"$set": doc}, upsert=True)
+        if not dry_run:
+            app_db[COLLECTION].update_one({"_id": doc["_id"]}, {"$set": doc}, upsert=True)
         docs.append(doc)
     return len(docs), docs
 
