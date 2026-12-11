@@ -91,6 +91,17 @@ CORPORATE_EVENT_BASE_SEVERITY = {
     "decrease": "low",
 }
 
+# Investor Q&A (quant_data.irm_qa): recent answered questions per symbol.
+# High volume or risk keywords in Q&A become advisory findings (no LLM here;
+# the LLM summary is injected in quantAnalyzer's portfolio_risk_llm).
+IRM_QA_COLLECTION = "irm_qa"
+IRM_QA_LOOKBACK_DAYS = 30
+IRM_QA_MIN_COUNT = 10
+IRM_QA_KEYWORDS = (
+    "减持", "质押", "亏损", "诉讼", "退市", "业绩下滑", "商誉",
+    "解禁", "股东户数", "募集资金", "监管", "处罚",
+)
+
 # Volatility thresholds (annualized realized vol and ATR as fraction of close).
 VOL_ANNUAL_MEDIUM = 0.60
 VOL_ANNUAL_HIGH = 0.80
@@ -657,6 +668,52 @@ def check_corporate_events(data_db, symbol: str, base_date: str) -> List[RiskFin
     return findings
 
 
+def check_irm_qa_concerns(data_db, symbol: str, base_date: str) -> List[RiskFinding]:
+    """Recent investor Q&A volume/keywords (advisory evidence)."""
+    try:
+        base = _parse_date(base_date) or datetime.utcnow()
+        cutoff = (base - timedelta(days=IRM_QA_LOOKBACK_DAYS)).strftime("%Y%m%d")
+        col = data_db[IRM_QA_COLLECTION]
+        query = {"ts_code": symbol, "answer_date": {"$gte": cutoff}}
+        qa_count = col.count_documents(query)
+        if qa_count < IRM_QA_MIN_COUNT:
+            return []
+        rows = list(
+            col.find(query, {"q": 1, "a": 1, "answer_date": 1, "url": 1})
+            .sort("answer_date", -1)
+            .limit(8)
+        )
+    except Exception:
+        return []
+
+    text = " ".join(f"{row.get('q') or ''} {row.get('a') or ''}" for row in rows)
+    hits = [kw for kw in IRM_QA_KEYWORDS if kw in text]
+    latest = rows[0] if rows else {}
+    severity = "medium" if hits else "low"
+    detail = f"近{IRM_QA_LOOKBACK_DAYS}天 {qa_count} 条互动问答"
+    if hits:
+        detail += f"；命中风险关键词：{'、'.join(hits)}"
+    latest_q = str(latest.get("q") or "").strip()
+    if latest_q:
+        detail += f"；最新提问：{latest_q[:80]}"
+    return [
+        RiskFinding(
+            code="irm_qa_concerns",
+            severity=severity,
+            title="投资者问答关切" if hits else "投资者问答活跃",
+            detail=detail,
+            metrics={
+                "qa_count": qa_count,
+                "keyword_hits": hits,
+                "latest_answer_date": latest.get("answer_date"),
+                "latest_q": latest_q[:120],
+                "latest_a": str(latest.get("a") or "").strip()[:200],
+                "url": latest.get("url"),
+            },
+        )
+    ]
+
+
 def check_high_volatility(data_db, symbol: str, base_date: str) -> List[RiskFinding]:
     """高波动: realized vol / ATR% / historical vol percentile."""
     try:
@@ -767,6 +824,7 @@ CHECKS = (
     ("share_float", check_share_unlock),
     (HOLDER_TRADE_COLLECTION, check_holder_reduction),
     (CORPORATE_EVENTS_COLLECTION, check_corporate_events),
+    (IRM_QA_COLLECTION, check_irm_qa_concerns),
 )
 
 
