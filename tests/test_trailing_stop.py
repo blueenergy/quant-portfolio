@@ -193,6 +193,7 @@ def test_run_trailing_stop_monitor_generates_sell_plan_on_trigger():
         user_id="user-1",
         base_date="20250107",
         preset_id="preset-trailing",
+        params_override={"top_n": 5},
         price_fetcher=_price_fetcher,
     )
 
@@ -201,6 +202,8 @@ def test_run_trailing_stop_monitor_generates_sell_plan_on_trigger():
     sell_plan = cols.trade_plans.find_one({"plan_id": result["sell_plan_id"]})
     assert sell_plan["plan_type"] == "trailing_stop_sell"
     assert sell_plan["status"] == "approved"
+    assert sell_plan["preset_id"] == "preset-trailing"
+    assert sell_plan["params_override"] == {"top_n": 5}
     items = list(cols.trade_plan_items.find({"plan_id": result["sell_plan_id"]}))
     assert len(items) == 1
     assert items[0]["delta_shares"] == -100

@@ -49,12 +49,26 @@ def find_active_plan_subscriptions(
         "base_date": 1,
         "status": 1,
         "live_signals_published_at": 1,
+        "created_at": 1,
     }
     latest_by_combo: Dict[Tuple[Any, Any, Any], Dict[str, Any]] = {}
+    # Latest plan that still carries lineage reconstruction params. Trailing-stop
+    # sell plans (and possibly other non-strategy plans) historically persisted
+    # neither preset_id nor params_override; falling back to the default preset
+    # then resolves to a different params_hash and the lineage guard refuses.
+    params_by_combo: Dict[Tuple[Any, Any, Any], Dict[str, Any]] = {}
+
+    def _plan_order(plan: Dict[str, Any]) -> Tuple[str, str]:
+        return (str(plan.get("base_date") or ""), str(plan.get("created_at") or ""))
+
     for plan in collections.trade_plans.find(query, projection):
+        key = (plan.get("strategy_template_id"), plan.get("params_hash"), plan.get("user_id"))
+        if plan.get("preset_id") or (plan.get("params_override") or {}):
+            existing_params = params_by_combo.get(key)
+            if existing_params is None or _plan_order(plan) > _plan_order(existing_params):
+                params_by_combo[key] = plan
         if not _plan_is_committed(plan):
             continue
-        key = (plan.get("strategy_template_id"), plan.get("params_hash"), plan.get("user_id"))
         existing = latest_by_combo.get(key)
         if existing is None or str(plan.get("base_date") or "") > str(existing.get("base_date") or ""):
             latest_by_combo[key] = plan
@@ -62,13 +76,17 @@ def find_active_plan_subscriptions(
     for (strategy_template_id, params_hash, user_id), plan in latest_by_combo.items():
         if is_lineage_paused(collections, strategy_template_id, params_hash, user_id):
             continue
+        params_source = plan
+        if not (plan.get("preset_id") or (plan.get("params_override") or {})):
+            key = (strategy_template_id, params_hash, user_id)
+            params_source = params_by_combo.get(key) or plan
         subscriptions.append(
             {
                 "strategy_template_id": strategy_template_id,
                 "params_hash": params_hash,
                 "user_id": user_id,
-                "preset_id": plan.get("preset_id"),
-                "params_override": plan.get("params_override") or {},
+                "preset_id": params_source.get("preset_id"),
+                "params_override": params_source.get("params_override") or {},
                 "source_base_date": plan.get("base_date"),
             }
         )

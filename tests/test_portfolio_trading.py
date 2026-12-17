@@ -2594,6 +2594,47 @@ def test_find_active_plan_subscriptions_requires_commitment():
     assert subs[0]["preset_id"] == "preset-1"
 
 
+def test_find_active_plan_subscriptions_recovers_params_from_lineage_plan():
+    _, _, cols = _setup_dbs()
+    cols.trade_plans.insert_one(
+        {
+            "plan_id": "p-observation",
+            "strategy_template_id": "growth_cycle_index_enhanced",
+            "params_hash": "hash-a",
+            "user_id": "user-1",
+            "preset_id": None,
+            "params_override": {"top_n": 30, "model_id": "sleeve-x"},
+            "base_date": "20250106",
+            "record_kind": "observation",
+            "origin": "strategy",
+            "status": "generated",
+            "created_at": "20250106T11:30:00",
+        }
+    )
+    # Trailing-stop sell plans used to omit preset_id and params_override while
+    # still counting as committed. Subscriptions must not lose the lineage params.
+    cols.trade_plans.insert_one(
+        {
+            "plan_id": "p-trailing",
+            "strategy_template_id": "growth_cycle_index_enhanced",
+            "params_hash": "hash-a",
+            "user_id": "user-1",
+            "base_date": "20250106",
+            "record_kind": "trade_plan",
+            "origin": "trailing_stop_monitor",
+            "status": "executed_paper",
+            "created_at": "20250106T11:40:00",
+        }
+    )
+
+    subs = find_active_plan_subscriptions(cols, as_of_date="20250107", lookback_days=120)
+
+    assert len(subs) == 1
+    assert subs[0]["params_hash"] == "hash-a"
+    assert subs[0]["params_override"] == {"top_n": 30, "model_id": "sleeve-x"}
+    assert subs[0]["source_base_date"] == "20250106"
+
+
 def test_approved_plan_without_execution_is_not_auto_subscription():
     _, _, cols = _setup_dbs()
     cols.trade_plans.insert_one(
