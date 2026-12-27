@@ -24,6 +24,7 @@ from typing import List, Optional, Sequence
 from portfolio.db import get_app_db, get_data_db, get_mongo_client
 from sleeve import dividend_lowturn as dividend
 from sleeve import hs300_3factor as hs300_3f
+from sleeve import hs300_3factor_conditional as hs300_3f_cond
 from sleeve import quality_lowrisk as quality
 from sleeve.universe import trading_calendar
 
@@ -126,12 +127,38 @@ def run_hs300_3factor(
     return 0
 
 
+def run_hs300_3factor_conditional(
+    app_db,
+    data_db,
+    client,
+    date: str,
+    calendar: Sequence[str],
+    *,
+    force: bool,
+    dry_run: bool,
+) -> int:
+    """Advance the event-driven hs300 sleeve and publish today's target daily."""
+    last = hs300_3f_cond.latest_record(app_db, date)
+    due = force or last is None or (last or {}).get("rebalance_date") != date
+    print(
+        f"hs300_3factor_conditional: last={None if not last else last['rebalance_date']} due={due}",
+        flush=True,
+    )
+    if due:
+        written, _ = hs300_3f_cond.run(app_db, data_db, [date], dry_run=dry_run)
+        print(f"hs300_3factor_conditional: run records={written}", flush=True)
+    if not dry_run:
+        published = hs300_3f_cond.publish_daily(app_db, client, date)
+        print(f"hs300_3factor_conditional: publish={published}", flush=True)
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--date", default=dt.date.today().strftime("%Y%m%d"))
     parser.add_argument(
         "--sleeve",
-        choices=("both", "quality", "dividend", "hs300_3factor"),
+        choices=("both", "quality", "dividend", "hs300_3factor", "hs300_3factor_conditional"),
         default="both",
     )
     parser.add_argument("--factor-version", default=quality.FACTOR_VERSION_FM2)
@@ -170,6 +197,16 @@ def main(argv=None) -> int:
         )
     if args.sleeve in ("both", "hs300_3factor"):
         run_hs300_3factor(
+            app_db,
+            data_db,
+            client,
+            args.date,
+            calendar,
+            force=args.force,
+            dry_run=args.dry_run,
+        )
+    if args.sleeve in ("both", "hs300_3factor_conditional"):
+        run_hs300_3factor_conditional(
             app_db,
             data_db,
             client,
