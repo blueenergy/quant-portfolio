@@ -6,7 +6,9 @@
 # safety net.
 5 19 * * 1-5 cd /app && python tools/run_sleeves.py --sleeve quality --factor-version fm2
 10 19 * * 1-5 cd /app && python tools/run_sleeves.py --sleeve dividend
+15 19 * * 1-5 cd /app && python tools/run_sleeves.py --sleeve hs300_3factor
 59 23 * * 1-5 cd /app && python tools/run_sleeves.py --sleeve both
+59 23 * * 1-5 cd /app && python tools/run_sleeves.py --sleeve hs300_3factor
 
 # Auto plan-generation trigger - 19:30 (weekdays only), after scoring completes.
 # Enqueues one auto-mode generation task per subscribed (strategy, params, user)
