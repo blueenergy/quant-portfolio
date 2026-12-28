@@ -20,6 +20,8 @@ def test_plan_param_keys_exclude_operational_toggles():
     assert "monitor_can_trade" not in PLAN_PARAM_KEYS
     assert "regime_cash" not in PLAN_PARAM_KEYS
     assert "trailing_stop_pct" in PLAN_SNAPSHOT_PARAM_KEYS
+    assert "take_profit_pct" in PLAN_SNAPSHOT_PARAM_KEYS
+    assert "take_profit_pct" not in PLAN_PARAM_KEYS
     assert "regime_cash" in PLAN_SNAPSHOT_PARAM_KEYS
     assert "regime_rule" in PLAN_SNAPSHOT_PARAM_KEYS
     assert "regime_rule" not in PLAN_PARAM_KEYS

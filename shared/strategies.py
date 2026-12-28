@@ -33,6 +33,7 @@ PLAN_PARAM_KEYS = {
 # Superset used for plan snapshots / display (includes execution tuning fields).
 PLAN_SNAPSHOT_PARAM_KEYS = PLAN_PARAM_KEYS | {
     "trailing_stop_pct",
+    "take_profit_pct",
     "lot_size",
     "transaction_cost",
     "buy_commission_rate",

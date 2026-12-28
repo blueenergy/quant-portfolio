@@ -79,6 +79,10 @@ from portfolio.strategies import (
     selected_preset_id_for_plan,
     strategy_display_name,
 )
+from portfolio.take_profit import (
+    resolve_take_profit_pct_for_lineage,
+    take_profit_pct_for_snapshot,
+)
 from portfolio.trailing_stop import (
     get_trailing_stop_cycle_exclusions,
     resolve_trailing_stop_pct_for_lineage,
@@ -270,6 +274,13 @@ def generate_trade_plan(
     if write:
         seed_lineage_trailing_stop_from_config(cols, strategy_template_id, params_hash, owner_id, config)
     resolved_trailing_stop_pct = resolve_trailing_stop_pct_for_lineage(
+        cols,
+        strategy_template_id,
+        params_hash,
+        owner_id,
+        config=config,
+    )
+    resolved_take_profit_pct = resolve_take_profit_pct_for_lineage(
         cols,
         strategy_template_id,
         params_hash,
@@ -599,6 +610,7 @@ def generate_trade_plan(
         "params_snapshot": {
             **normalized_plan_params(config),
             **trailing_stop_pct_for_snapshot(resolved_trailing_stop_pct),
+            **take_profit_pct_for_snapshot(resolved_take_profit_pct),
             **(
                 {"regime_cash": True}
                 if regime_cash.get("enabled")
@@ -951,7 +963,14 @@ def generate_manual_rebalance_plan(
         "user_id": owner_id,
         "preset_id": anchor.get("preset_id"),
         "params_hash": params_hash,
-        "params_snapshot": normalized_plan_params(config),
+        "params_snapshot": {
+            **normalized_plan_params(config),
+            **take_profit_pct_for_snapshot(
+                resolve_take_profit_pct_for_lineage(
+                    cols, strategy_template_id, params_hash, owner_id, config=config
+                )
+            ),
+        },
         "params_override": anchor.get("params_override") or {},
         "strategy_name": anchor.get("strategy_name") or strategy_display_name(config, strategy_template_id),
         "base_date": base_date,
