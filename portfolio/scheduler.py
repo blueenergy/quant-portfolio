@@ -70,16 +70,18 @@ def find_active_plan_subscriptions(
         if not _plan_is_committed(plan):
             continue
         existing = latest_by_combo.get(key)
-        if existing is None or str(plan.get("base_date") or "") > str(existing.get("base_date") or ""):
+        if existing is None or _plan_order(plan) > _plan_order(existing):
             latest_by_combo[key] = plan
     subscriptions: List[Dict[str, Any]] = []
     for (strategy_template_id, params_hash, user_id), plan in latest_by_combo.items():
         if is_lineage_paused(collections, strategy_template_id, params_hash, user_id):
             continue
-        params_source = plan
-        if not (plan.get("preset_id") or (plan.get("params_override") or {})):
-            key = (strategy_template_id, params_hash, user_id)
-            params_source = params_by_combo.get(key) or plan
+        # The latest params-bearing plan defines the lineage's current operational
+        # config even when it is a newer same-day force/rebuild plan that is not
+        # itself committed yet (e.g. an all-hold rebuild that auto-publish marks
+        # noop). Falling back only when the committed row lacked params would
+        # keep replaying the older fixed_notional/override settings.
+        params_source = params_by_combo.get((strategy_template_id, params_hash, user_id)) or plan
         subscriptions.append(
             {
                 "strategy_template_id": strategy_template_id,

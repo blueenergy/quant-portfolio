@@ -2681,6 +2681,44 @@ def test_find_active_plan_subscriptions_requires_commitment():
     assert subs[0]["preset_id"] == "preset-1"
 
 
+def test_find_active_plan_subscriptions_prefers_latest_same_base_date_plan():
+    """A same-day force rebuild supersedes the earlier executed row for params."""
+    _, _, cols = _setup_dbs()
+    cols.trade_plans.insert_one(
+        {
+            "plan_id": "p-old",
+            "strategy_template_id": "growth_cycle_index_enhanced",
+            "params_hash": "hash-a",
+            "user_id": "user-1",
+            "preset_id": None,
+            "params_override": {"capital_basis": "fixed_notional"},
+            "base_date": "20250106",
+            "status": "executed_live",
+            "live_signals_published_at": "20250106T12:00:00",
+            "created_at": "20250106T11:30:00",
+        }
+    )
+    cols.trade_plans.insert_one(
+        {
+            "plan_id": "p-force",
+            "strategy_template_id": "growth_cycle_index_enhanced",
+            "params_hash": "hash-a",
+            "user_id": "user-1",
+            "preset_id": None,
+            "params_override": {"capital_basis": "account_equity", "rebalance_band_pct": 0.05},
+            "base_date": "20250106",
+            "status": "approved",
+            "created_at": "20250106T15:30:00",
+        }
+    )
+
+    subs = find_active_plan_subscriptions(cols, as_of_date="20250107", lookback_days=120)
+
+    assert len(subs) == 1
+    assert subs[0]["params_override"]["capital_basis"] == "account_equity"
+    assert subs[0]["params_override"]["rebalance_band_pct"] == 0.05
+
+
 def test_find_active_plan_subscriptions_recovers_params_from_lineage_plan():
     _, _, cols = _setup_dbs()
     cols.trade_plans.insert_one(
