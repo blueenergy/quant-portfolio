@@ -143,3 +143,16 @@ def test_rescan_window_picks_up_fill_stamped_before_checkpoint(collections):
         assert sync_subaccount_positions(cols, fin, enabled=["sa_967400d3"], rescan_window_seconds=3600)["applied"] == 0
     finally:
         sync_mod.time.time = original
+
+
+def test_sync_enabled_flag_on_subaccount_overrides_env(collections, monkeypatch):
+    """The DB flag ``sync_enabled`` is the whitelist; env is only a fallback."""
+    from portfolio.subaccount_sync import enabled_subaccounts
+
+    cols, _ = collections
+    monkeypatch.setenv("SUBACCOUNT_SYNC_ENABLED", "sa_other")
+    # no row flagged -> env fallback
+    assert enabled_subaccounts(cols) == ["sa_other"]
+    cols.subaccounts.update_one({"subaccount_id": "sa_967400d3"}, {"$set": {"sync_enabled": True}})
+    # flagged row wins over env
+    assert enabled_subaccounts(cols) == ["sa_967400d3"]

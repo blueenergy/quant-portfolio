@@ -7,8 +7,14 @@ collection and replays new fills into ``portfolio_subaccount_positions`` with
 an idempotency key of ``(subaccount_id, order_id)``.
 
 Enabled per subaccount by the caller: only subaccount ids in ``enabled`` (or
-the ``SUBACCOUNT_SYNC_ENABLED`` env list) are written. The first rollout is
-967 only.
+the subaccount table's ``sync_enabled`` rows) are written. The first rollout
+is 967 only.
+
+Whitelist source: the ``portfolio_subaccounts.status`` of ``enabled_sync`` is
+not used because ``status`` means the subaccount is live; the sync whitelist
+is an explicit ``sync_enabled`` flag on the subaccount doc (default false), so
+onboarding a new subaccount is a DB flag flip, not an env edit + redeploy.
+``SUBACCOUNT_SYNC_ENABLED`` remains as a fallback when no row is flagged.
 
 Resolution of a fill's subaccount, in order:
   1. ``trade_executions.subaccount_id`` (trading_manual manual entry);
@@ -39,7 +45,22 @@ FILL_STATUSES = {"filled", "partial_filled", "partially_filled", "executed"}
 RESCAN_WINDOW_SECONDS = 3 * 24 * 3600
 
 
-def enabled_subaccounts() -> List[str]:
+def enabled_subaccounts(collections=None) -> List[str]:
+    """Subaccount ids whose positions the sync may write.
+
+    Order: explicit ``enabled`` argument (caller) > ``sync_enabled`` flag on
+    ``portfolio_subaccounts`` > ``SUBACCOUNT_SYNC_ENABLED`` env list (legacy).
+    """
+    if collections is not None:
+        coll = getattr(collections, "subaccounts", None)
+        if coll is not None:
+            flagged = sorted(
+                str(row.get("subaccount_id") or "")
+                for row in coll.find({"sync_enabled": True}, {"_id": 0, "subaccount_id": 1})
+                if row.get("subaccount_id")
+            )
+            if flagged:
+                return flagged
     raw = str(os.getenv("SUBACCOUNT_SYNC_ENABLED") or "").strip()
     if not raw:
         return []
@@ -205,7 +226,7 @@ def sync_subaccount_positions(
     is still applied (idempotency keeps the replay safe). Returns a small audit
     dict.
     """
-    enabled_ids = sorted(set(enabled if enabled is not None else enabled_subaccounts()))
+    enabled_ids = sorted(set(enabled if enabled is not None else enabled_subaccounts(collections)))
     if not enabled_ids:
         return {"enabled": [], "applied": 0, "skipped": "no subaccounts enabled"}
     if app_db is None:

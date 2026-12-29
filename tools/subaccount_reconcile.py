@@ -27,9 +27,10 @@ import os
 import sys
 
 
-def _enabled_from_env() -> list[str]:
-    raw = str(os.getenv("SUBACCOUNT_SYNC_ENABLED") or "").strip()
-    return sorted({part.strip() for part in raw.split(",") if part.strip()})
+def _enabled_collections(collections) -> list[str]:
+    from portfolio.subaccount_sync import enabled_subaccounts
+
+    return enabled_subaccounts(collections)
 
 
 def _live_snapshots(collections):
@@ -79,7 +80,7 @@ def reconcile_one(collections, subaccount: dict) -> dict:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Reconcile subaccount positions with the live snapshot")
-    parser.add_argument("--subaccount", action="append", default=None, help="subaccount_id (repeatable); default: SUBACCOUNT_SYNC_ENABLED")
+    parser.add_argument("--subaccount", action="append", default=None, help="subaccount_id (repeatable); default: sync_enabled subaccounts")
     parser.add_argument("--json", action="store_true", help="print only the JSON report")
     parser.add_argument("--alert", action="store_true", help="send a DingTalk alert on DIFF")
     args = parser.parse_args(argv)
@@ -87,7 +88,7 @@ def main(argv=None) -> int:
     from portfolio.db import get_trading_collections
 
     collections = get_trading_collections()
-    wanted = sorted(set(args.subaccount or _enabled_from_env()))
+    wanted = sorted(set(args.subaccount or _enabled_collections(collections)))
     if not wanted:
         report = {"enabled": [], "results": [], "ok": True, "note": "no subaccounts enabled"}
     else:
