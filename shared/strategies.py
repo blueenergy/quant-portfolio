@@ -49,6 +49,9 @@ PLAN_SNAPSHOT_PARAM_KEYS = PLAN_PARAM_KEYS | {
     "min_buy_lots",
     "regime_cash",
     "regime_rule",
+    # Rebalance no-trade band (operational sizing rule, not lineage identity).
+    "rebalance_band_pct",
+    "min_trade_amount",
 }
 
 

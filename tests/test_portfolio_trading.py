@@ -353,6 +353,93 @@ def test_generate_trade_plan_writes_rebalance_plan_and_items():
     assert cols.trade_plans.find_one({"plan_id": result["plan"]["plan_id"]})
 
 
+def test_generate_trade_plan_band_params_are_snapshot_only():
+    """No-trade band params are operational: they show in snapshot, never fork lineage."""
+    app_db, data_db, cols = _setup_dbs()
+    banded = generate_trade_plan(
+        strategy_template_id="growth_cycle_index_enhanced",
+        base_date="20250106",
+        mode="rebalance",
+        app_db=app_db,
+        data_db=data_db,
+        trading_collections=cols,
+        params_override={"rebalance_band_pct": 0.05, "min_trade_amount": 3000},
+        exact_override=True,
+    )
+    assert banded["plan"]["params_snapshot"]["rebalance_band_pct"] == 0.05
+    assert banded["plan"]["params_snapshot"]["min_trade_amount"] == 3000
+
+    app2, data2, cols2 = _setup_dbs()
+    base = generate_trade_plan(
+        strategy_template_id="growth_cycle_index_enhanced",
+        base_date="20250106",
+        mode="rebalance",
+        app_db=app2,
+        data_db=data2,
+        trading_collections=cols2,
+    )
+    assert banded["plan"]["params_hash"] == base["plan"]["params_hash"]
+
+
+def test_band_suppresses_only_small_drift_on_existing_holdings():
+    from portfolio.plans.generation import _band_suppresses_rebalance
+
+    # 601818 example: 37600 shares @3.25 = 122200 vs target 121250 (+0.78%),
+    # target 37300 -> delta -300 (975 yuan). 5% band suppresses it.
+    assert _band_suppresses_rebalance(
+        current_shares=37600,
+        target_shares=37300,
+        price=3.25,
+        target_notional=121250.0,
+        band_pct=0.05,
+        min_trade_amount=3000.0,
+    )
+    # Even with band off, min_trade_amount=3000 suppresses the 975-yuan trade.
+    assert _band_suppresses_rebalance(
+        current_shares=37600,
+        target_shares=37300,
+        price=3.25,
+        target_notional=121250.0,
+        band_pct=0.0,
+        min_trade_amount=3000.0,
+    )
+    # A large drift (30000 shares @3.25 = 97500, -19.6%) is not suppressed.
+    assert not _band_suppresses_rebalance(
+        current_shares=30000,
+        target_shares=37300,
+        price=3.25,
+        target_notional=121250.0,
+        band_pct=0.05,
+        min_trade_amount=3000.0,
+    )
+    # New entries and exits are never band-suppressed.
+    assert not _band_suppresses_rebalance(
+        current_shares=0,
+        target_shares=100,
+        price=3.25,
+        target_notional=121250.0,
+        band_pct=0.05,
+        min_trade_amount=3000.0,
+    )
+    assert not _band_suppresses_rebalance(
+        current_shares=37600,
+        target_shares=0,
+        price=3.25,
+        target_notional=121250.0,
+        band_pct=0.05,
+        min_trade_amount=3000.0,
+    )
+    # Disabled defaults keep current behaviour (always trade any lot delta).
+    assert not _band_suppresses_rebalance(
+        current_shares=37600,
+        target_shares=37300,
+        price=3.25,
+        target_notional=121250.0,
+        band_pct=0.0,
+        min_trade_amount=0.0,
+    )
+
+
 def test_generate_trade_plan_refuses_when_lineage_cannot_be_reproduced():
     """Lineage invariant: a regeneration that resolves to another lineage must abort."""
     app_db, data_db, cols = _setup_dbs()

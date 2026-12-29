@@ -489,6 +489,17 @@ def generate_trade_plan(
         # ``drift_delta_shares`` for display, while the executable
         # ``delta_shares`` is zeroed so downstream execution skips the item.
         delta = drift_delta if trading_enabled else 0
+        if delta != 0 and _band_suppresses_rebalance(
+            current_shares=current_shares,
+            target_shares=target_shares,
+            price=price,
+            target_notional=position_amount,
+            band_pct=_config_nonnegative_float(config.get("rebalance_band_pct")),
+            min_trade_amount=_config_nonnegative_float(config.get("min_trade_amount")),
+        ):
+            # A small weight drift on an existing holding: keep the position
+            # unchanged (hold) instead of paying fees/slippage for a noise lot.
+            delta = 0
         # If board-lot normalization resolves a too-small STAR order by keeping
         # the current position unchanged, the final hold item has no order to
         # block. Keep blockers only for real buy/sell/skip outcomes.
@@ -1045,3 +1056,45 @@ def _safe_float(value: Any) -> Optional[float]:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _config_nonnegative_float(value: Any) -> float:
+    number = _safe_float(value)
+    if number is None or number <= 0:
+        return 0.0
+    return float(number)
+
+
+def _band_suppresses_rebalance(
+    *,
+    current_shares: int,
+    target_shares: int,
+    price: Optional[float],
+    target_notional: float,
+    band_pct: float,
+    min_trade_amount: float,
+) -> bool:
+    """True when an existing holding's drift should not be traded.
+
+    Only holdings that remain in the target are eligible: new entries
+    (current_shares == 0), exits (target_shares == 0) and names without a
+    usable price always stay tradable. Keeping ``drift_delta_shares`` for
+    display while zeroing ``delta_shares`` lets the plan show the drift without
+    turning it into an order.
+    """
+
+    if current_shares <= 0 or target_shares <= 0:
+        return False
+    if price is None or float(price) <= 0:
+        return False
+    delta = abs(int(target_shares) - int(current_shares))
+    if delta == 0:
+        return False
+    px = float(price)
+    if band_pct > 0 and target_notional and target_notional > 0:
+        deviation = abs(int(current_shares) * px - float(target_notional)) / float(target_notional)
+        if deviation < band_pct:
+            return True
+    if min_trade_amount > 0 and delta * px < min_trade_amount:
+        return True
+    return False

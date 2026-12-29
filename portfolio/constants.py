@@ -65,6 +65,13 @@ GROWTH_CYCLE_PARAMETER_SCHEMA: Dict[str, Dict[str, Any]] = {
     "candidate_pool_enabled": {"type": "boolean"},
     "candidate_pool_multiplier": {"type": "integer", "min": 1},
     "min_buy_lots": {"type": "integer", "min": 1},
+    # Rebalance no-trade band: for names already held and still selected, skip
+    # a weight-drift trade when the position deviates less than this fraction
+    # from its target notional (or the trade value is below min_trade_amount).
+    # New names and exits are never suppressed. Excluded from PLAN_PARAM_KEYS
+    # so tuning the band does not fork the plan/position lineage.
+    "rebalance_band_pct": {"type": "number", "min": 0, "max": 1, "nullable": True},
+    "min_trade_amount": {"type": "number", "min": 0, "nullable": True},
     # When false (default) non-rebalance ("monitor") days only display portfolio
     # drift and never produce executable trades; the portfolio is rebalanced
     # strictly every ``rebalance_days``. Set true to allow intra-cycle drift
