@@ -266,6 +266,17 @@ def process_one(collections, worker_id: str, app_db=None, data_db=None):
             "last_message": None,
         },
     )
+    # Subaccount dual-write (3b): before generating, replay any fills recorded
+    # since the last checkpoint into portfolio_subaccount_positions so the plan
+    # sizes against an up-to-date book. Failures never block plan generation.
+    try:
+        from portfolio.subaccount_sync import sync_subaccount_positions
+
+        sync_result = sync_subaccount_positions(collections, app_db)
+        if sync_result.get("applied"):
+            log.info("subaccount sync before plan generation: %s", sync_result)
+    except Exception:  # noqa: BLE001 - advisory, never block generation
+        log.warning("subaccount sync skipped due to error", exc_info=True)
     if task.get("task_type") == "generate_manual_rebalance_plan":
         try:
             result = generate_manual_rebalance_plan(

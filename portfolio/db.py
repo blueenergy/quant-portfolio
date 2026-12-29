@@ -46,6 +46,8 @@ class TradingCollections:
     factor_jobs: Any
     factor_results: Any
     factor_catalog: Any
+    subaccounts: Any = None
+    subaccount_positions: Any = None
 
 
 def get_mongo_client() -> MongoClient:
@@ -97,6 +99,8 @@ def get_trading_collections(db=None) -> TradingCollections:
         factor_jobs=db["factor_backtest_jobs"],
         factor_results=db["factor_backtest_results"],
         factor_catalog=db["factor_catalog"],
+        subaccounts=db["portfolio_subaccounts"],
+        subaccount_positions=db["portfolio_subaccount_positions"],
     )
 
 
