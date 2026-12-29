@@ -522,7 +522,15 @@ def process_one(collections, worker_id: str, app_db=None, data_db=None):
             # larger book unmonitored with no error anywhere. Hold this path to the same
             # invariant the force path uses.
             expected_params_hash = str(task.get("params_hash") or "") or None
-        config = effective_strategy_config(template, preset, task.get("params_override"), exact_override=reconstruct_from_anchor)
+        # A task names the lineage it maintains and forwards that lineage's params_override
+        # verbatim, so resolve them exactly: a key the override carries as None (e.g.
+        # max_industry_weight) must stay None instead of falling back to the preset's
+        # value, which changes plan_params_hash and trips the lineage guard on every run
+        # (967400d3b7e4 / 0667f7f6f989 failed daily from 20261228 with resolved
+        # de15727738f7 / 7996a33d37ab). Only an empty override keeps the plain
+        # "None means not provided" reading.
+        exact_override = reconstruct_from_anchor or bool(task.get("params_override"))
+        config = effective_strategy_config(template, preset, task.get("params_override"), exact_override=exact_override)
         universe_index = str(config.get("universe_index") or "csi1000")
         decision, effective_score_date, scoring_status = _resolve_scoring_decision(
             effective_app_db, task["base_date"], universe_index
@@ -561,7 +569,7 @@ def process_one(collections, worker_id: str, app_db=None, data_db=None):
             params_override=task.get("params_override"),
             preset_id=task.get("preset_id"),
             excluded_symbols=task.get("excluded_symbols"),
-            exact_override=reconstruct_from_anchor,
+            exact_override=exact_override,
             expected_params_hash=expected_params_hash,
         )
         plan_id = result["plan"]["plan_id"]

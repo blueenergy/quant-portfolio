@@ -339,6 +339,87 @@ def _snapshot_age_seconds(value: Any) -> Optional[float]:
     return None
 
 
+def _lineage_live_signals(app_db, cols: TradingCollections, plan_meta: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Live ``trade_signals`` belonging to this lineage (param-scoped, never account-scoped)."""
+    user_id = plan_meta.get("user_id")
+    plan_ids = _lineage_plan_ids(cols, plan_meta)
+    if not plan_ids:
+        return []
+    signals = list(app_db["trade_signals"].find({"plan_id": {"$in": plan_ids}, "mode": "live"}))
+    if user_id:
+        signals = [row for row in signals if row.get("user_id") in (None, user_id)]
+    return signals
+
+
+def _live_lineage_securities_account_id(app_db, cols: TradingCollections, plan_meta: Dict[str, Any]) -> Optional[str]:
+    account_ids = sorted(
+        {str(row.get("securities_account_id")) for row in _lineage_live_signals(app_db, cols, plan_meta) if row.get("securities_account_id")}
+    )
+    return account_ids[0] if account_ids else None
+
+
+def _live_lineage_executions(app_db, cols: TradingCollections, plan_meta: Dict[str, Any]) -> List[Dict[str, Any]]:
+    signals = _lineage_live_signals(app_db, cols, plan_meta)
+    order_ids = [row.get("order_id") for row in signals if row.get("order_id")]
+    if not order_ids:
+        return []
+    user_id = plan_meta.get("user_id")
+    executions = list(app_db["trade_executions"].find({"order_id": {"$in": order_ids}}))
+    if user_id:
+        executions = [row for row in executions if row.get("user_id") in (None, user_id)]
+    return executions
+
+
+def _replay_live_lineage_positions(
+    executions: List[Dict[str, Any]], initial_capital: float
+) -> Tuple[Dict[str, Dict[str, Any]], float]:
+    """Weighted-average-cost book from the lineage's own live fills; returns (positions, cash)."""
+    by_symbol: Dict[str, List[Dict[str, Any]]] = {}
+    for row in _group_executions_by_order(executions):
+        symbol = row.get("symbol")
+        if symbol:
+            by_symbol.setdefault(str(symbol), []).append(row)
+
+    positions: Dict[str, Dict[str, Any]] = {}
+    cash = float(initial_capital)
+    for symbol, trades in by_symbol.items():
+        recon = _reconstruct_symbol_position(trades)
+        cash += recon["cash_flow"]
+        shares = int(recon["net_quantity"])
+        if shares > 0:
+            positions[symbol] = {
+                "symbol": symbol,
+                "name": recon.get("name", ""),
+                "industry": recon.get("industry", ""),
+                "shares": shares,
+                "cost_basis": recon["avg_cost"],
+            }
+    return positions, cash
+
+
+def _drop_untracked_account_positions(
+    positions: Dict[str, Dict[str, Any]], account_positions: Dict[str, int]
+) -> List[str]:
+    """Drop/clip replayed positions the brokerage account no longer holds.
+
+    Returns the adjusted symbols. Used where cash is not reconciled against the
+    account (fixed_notional), so a manual sell must not turn into a phantom
+    holding that the next plan sizes against.
+    """
+    adjusted: List[str] = []
+    for symbol in list(positions.keys()):
+        account_current = account_positions.get(_symbol_key(symbol), 0)
+        system_shares = int(positions[symbol].get("shares", 0) or 0)
+        if account_current <= 0:
+            positions.pop(symbol, None)
+            adjusted.append(symbol)
+        elif account_current < system_shares:
+            positions[symbol]["shares"] = account_current
+            positions[symbol]["account_current_shares"] = account_current
+            adjusted.append(symbol)
+    return adjusted
+
+
 def reconstruct_live_lineage_baseline(
     app_db,
     data_db,
@@ -365,19 +446,8 @@ def reconstruct_live_lineage_baseline(
     arrives. Execution readiness is a separate gate from plan generation.
     """
     user_id = plan_meta.get("user_id")
-    plan_ids = _lineage_plan_ids(cols, plan_meta)
-    signals = list(app_db["trade_signals"].find({"plan_id": {"$in": plan_ids}, "mode": "live"})) if plan_ids else []
-    if user_id:
-        signals = [row for row in signals if row.get("user_id") in (None, user_id)]
-    order_ids = [row.get("order_id") for row in signals if row.get("order_id")]
-    account_ids = sorted({str(row.get("securities_account_id")) for row in signals if row.get("securities_account_id")})
-    securities_account_id = account_ids[0] if account_ids else None
-
-    executions: List[Dict[str, Any]] = []
-    if order_ids:
-        executions = list(app_db["trade_executions"].find({"order_id": {"$in": order_ids}}))
-        if user_id:
-            executions = [row for row in executions if row.get("user_id") in (None, user_id)]
+    securities_account_id = _live_lineage_securities_account_id(app_db, cols, plan_meta)
+    executions = _live_lineage_executions(app_db, cols, plan_meta)
 
     baseline_synced_at = None
     baseline_stale = False
@@ -414,27 +484,7 @@ def reconstruct_live_lineage_baseline(
                 else:
                     baseline_synced_at = account.get("synced_at")
 
-    grouped = _group_executions_by_order(executions)
-    by_symbol: Dict[str, List[Dict[str, Any]]] = {}
-    for row in grouped:
-        symbol = row.get("symbol")
-        if symbol:
-            by_symbol.setdefault(str(symbol), []).append(row)
-
-    positions: Dict[str, Dict[str, Any]] = {}
-    cash = float(initial_capital)
-    for symbol, trades in by_symbol.items():
-        recon = _reconstruct_symbol_position(trades)
-        cash += recon["cash_flow"]
-        shares = int(recon["net_quantity"])
-        if shares > 0:
-            positions[symbol] = {
-                "symbol": symbol,
-                "name": recon.get("name", ""),
-                "industry": recon.get("industry", ""),
-                "shares": shares,
-                "cost_basis": recon["avg_cost"],
-            }
+    positions, cash = _replay_live_lineage_positions(executions, initial_capital)
 
     account_positions_synced = False
     account_position_adjusted_symbols: List[str] = []
@@ -445,17 +495,7 @@ def reconstruct_live_lineage_baseline(
             securities_account_id=securities_account_id,
         )
         if account_positions_synced:
-            for symbol in list(positions.keys()):
-                account_current = account_positions.get(_symbol_key(symbol), 0)
-                system_shares = int(positions[symbol].get("shares", 0) or 0)
-                if account_current <= 0:
-                    positions.pop(symbol, None)
-                    account_position_adjusted_symbols.append(symbol)
-                    continue
-                if account_current < system_shares:
-                    positions[symbol]["shares"] = account_current
-                    positions[symbol]["account_current_shares"] = account_current
-                    account_position_adjusted_symbols.append(symbol)
+            account_position_adjusted_symbols = _drop_untracked_account_positions(positions, account_positions)
 
     symbols = list(positions.keys())
     mark_prices, _ = latest_close_prices_on_or_before(data_db, symbols, base_date) if symbols else ({}, {})
@@ -526,14 +566,35 @@ def resolve_capital_baseline(
     paper_snapshot = latest_lineage_position_snapshot(cols, plan_meta, base_date, exclude_current_plan=False)
 
     if mode == CAPITAL_BASIS_FIXED_NOTIONAL:
+        # fixed_notional sizes against initial_capital but must still see the
+        # lineage's *actual* book: a live lineage (fixed_notional + live
+        # execution) has no paper snapshot, so carrying the empty one made the
+        # daily plan buy every target again instead of diffing the account.
+        securities_account_id = _live_lineage_securities_account_id(app_db, cols, plan_meta)
+        carried = position_map(paper_snapshot)
+        account_positions_synced = False
+        adjusted: List[str] = []
+        if not carried and securities_account_id:
+            executions = _live_lineage_executions(app_db, cols, plan_meta)
+            if executions:
+                carried, _ = _replay_live_lineage_positions(executions, 0.0)
+                tracked, account_positions_synced = _account_positions_by_symbol(
+                    app_db,
+                    user_id=plan_meta.get("user_id"),
+                    securities_account_id=securities_account_id,
+                )
+                if account_positions_synced:
+                    adjusted = _drop_untracked_account_positions(carried, tracked)
         return {
-            "positions": position_map(paper_snapshot),
+            "positions": carried,
             "cash": initial_capital,
             "equity": initial_capital,
             "capital_basis": CAPITAL_BASIS_FIXED_NOTIONAL,
-            "source": "fixed_notional",
-            "securities_account_id": None,
+            "source": "fixed_notional_positions" if carried else "fixed_notional",
+            "securities_account_id": securities_account_id,
             "baseline_synced_at": None,
+            "account_positions_synced": account_positions_synced,
+            "account_position_adjusted_symbols": sorted(set(adjusted)),
         }
 
     return {

@@ -3943,3 +3943,56 @@ def test_preview_task_resolves_data_db_when_worker_passes_none(monkeypatch):
     parity = task["result"]["parity"]
     assert parity["status"] == "clean"
     assert parity["unexplained_dates"] == 0
+
+
+def test_generate_trade_plan_fixed_notional_sees_live_lineage_positions():
+    """fixed_notional sizes off initial_capital but must diff against the lineage's
+    live book. Regression: with an empty carried book the daily plan re-bought every
+    target (8 fresh buys on a fully-invested account, 2026-12-29)."""
+    app_db, data_db, cols = _setup_dbs()
+    _seed_live_lineage(app_db, data_db, cols, buy_price=10.0)
+
+    result = generate_trade_plan(
+        strategy_template_id="growth_cycle_index_enhanced",
+        base_date="20250106",
+        mode="rebalance",
+        user_id="user-1",
+        params_override={"capital_basis": "fixed_notional", "initial_capital": 1_000_000},
+        app_db=app_db,
+        data_db=data_db,
+        trading_collections=cols,
+    )
+
+    summary = result["plan"]["summary"]
+    assert summary["capital_basis"] == "fixed_notional"
+    assert summary["equity"] == 1_000_000.0
+    assert summary["baseline_source"] == "fixed_notional_positions"
+    held = [item for item in result["items"] if item["symbol"] == "000001"]
+    assert held and held[0]["current_shares"] == 100
+    assert held[0]["delta_shares"] == held[0]["target_shares"] - 100
+
+
+def test_generate_trade_plan_fixed_notional_drops_positions_cleared_in_account():
+    app_db, data_db, cols = _setup_dbs()
+    _seed_live_lineage(app_db, data_db, cols, buy_price=10.0)
+    app_db["trader_positions"].insert_one(
+        {"user_id": "user-1", "securities_account_id": "acct-1", "symbol": "000001", "qty": 0}
+    )
+
+    result = generate_trade_plan(
+        strategy_template_id="growth_cycle_index_enhanced",
+        base_date="20250106",
+        mode="rebalance",
+        user_id="user-1",
+        params_override={"capital_basis": "fixed_notional", "initial_capital": 1_000_000},
+        force=True,
+        app_db=app_db,
+        data_db=data_db,
+        trading_collections=cols,
+    )
+
+    summary = result["plan"]["summary"]
+    assert summary["account_position_adjusted_symbols"] == ["000001"]
+    assert not [
+        item for item in result["items"] if item["symbol"] == "000001" and item["action"] == "sell"
+    ]

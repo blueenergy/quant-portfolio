@@ -186,3 +186,23 @@ def test_build_user_plan_id_includes_hash_and_user_suffix():
     plan_id = build_user_plan_id("growth_cycle_csi1000", "20240102", "user@example.com", "abcd1234efgh")
     assert plan_id.startswith("growth_cycle_csi1000_20240102_abcd1234_")
     assert build_user_plan_id("t1", "20240102", None, None) == "t1_20240102"
+
+
+def test_auto_task_override_keeps_lineage_hash_across_preset_substitution():
+    """Daily auto-generation regression (2026-12-28, 967400d3b7e4 / 0667f7f6f989).
+
+    A task names its lineage and forwards that lineage's params_override. A key the
+    override carries as ``None`` must be read exactly (worker sets
+    ``exact_override=True`` whenever the override is non-empty); the plain reading
+    drops it, the fallback preset's value wins, and the lineage guard rejects the
+    task on every run.
+    """
+    template = {"strategy_template_id": "t1", "score_type": "growth_cycle"}
+    lineage = {"params": {"top_n": 8, "rebalance_days": 1, "universe_index": "hs300", "max_industry_weight": None}}
+    forwarded = lineage["params"]
+    expected = plan_params_hash(effective_strategy_config(template, lineage, None))
+
+    fallback = {"params": {"top_n": 10, "rebalance_days": 30, "universe_index": "hs300", "max_industry_weight": 0.2}}
+
+    assert plan_params_hash(effective_strategy_config(template, fallback, forwarded, exact_override=True)) == expected
+    assert plan_params_hash(effective_strategy_config(template, fallback, forwarded)) != expected
