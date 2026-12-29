@@ -77,7 +77,7 @@ def test_sync_applies_buy_and_sell_and_is_idempotent(collections):
             _fill("o-unowned", "600519.SH", "buy", 100, 100.0, 103.0),
         ]
     )
-    result = sync_subaccount_positions(cols, fin, enabled=["sa_967400d3"])
+    result = sync_subaccount_positions(cols, fin, enabled=["sa_967400d3"], rescan_window_seconds=0)
     assert result["applied"] == 2
     assert result["unowned"] == 1
     row = cols.subaccount_positions.find_one({"subaccount_id": "sa_967400d3", "symbol": "600900.SH"})
@@ -88,7 +88,7 @@ def test_sync_applies_buy_and_sell_and_is_idempotent(collections):
     assert cols.subaccount_positions.find_one({"symbol": "600519.SH"}) is None
 
     # replaying the same fills must not double-apply
-    again = sync_subaccount_positions(cols, fin, enabled=["sa_967400d3"])
+    again = sync_subaccount_positions(cols, fin, enabled=["sa_967400d3"], rescan_window_seconds=0)
     assert again["applied"] == 0
     row = cols.subaccount_positions.find_one({"subaccount_id": "sa_967400d3", "symbol": "600900.SH"})
     assert row["shares"] == 3800
@@ -102,11 +102,11 @@ def test_sync_respects_enabled_whitelist_and_checkpoint(collections):
             _fill("o2", "600019.SH", "buy", 100, 5.0, 501.0, book_attribution=[{"params_hash": "otherhash000"}]),
         ]
     )
-    result = sync_subaccount_positions(cols, fin, enabled=["sa_967400d3"])
+    result = sync_subaccount_positions(cols, fin, enabled=["sa_967400d3"], rescan_window_seconds=0)
     assert result["applied"] == 1
     assert cols.subaccount_positions.find_one({"subaccount_id": "sa_other"}) is None
     # checkpoint advanced past both rows: a second run without new data is a no-op
-    again = sync_subaccount_positions(cols, fin, enabled=["sa_967400d3"])
+    again = sync_subaccount_positions(cols, fin, enabled=["sa_967400d3"], rescan_window_seconds=0)
     assert again["applied"] == 0
     assert again["checkpoint_before"] == pytest.approx(501.0)
 
@@ -114,5 +114,32 @@ def test_sync_respects_enabled_whitelist_and_checkpoint(collections):
 def test_sync_explicit_since_ts_replays_from_scratch(collections):
     cols, fin = collections
     fin["trade_executions"].insert_one(_fill("o1", "600900.SH", "buy", 100, 30.0, 10.0, plan_id="p-967"))
-    result = sync_subaccount_positions(cols, fin, enabled=["sa_967400d3"], since_ts=0.0)
+    result = sync_subaccount_positions(cols, fin, enabled=["sa_967400d3"], since_ts=0.0, rescan_window_seconds=0)
     assert result["applied"] == 1
+
+
+def test_rescan_window_picks_up_fill_stamped_before_checkpoint(collections):
+    """A fill whose timestamp predates the checkpoint but was written after it is applied."""
+    import portfolio.subaccount_sync as sync_mod
+
+    cols, fin = collections
+    # Control the clock so "now - window" sits before the backdated fill.
+    clock = {"now": 10_000.0}
+    original = sync_mod.time.time
+    sync_mod.time.time = lambda: clock["now"]
+    try:
+        fin["trade_executions"].insert_one(_fill("o-late", "600900.SH", "buy", 100, 30.0, 9_900.0, plan_id="p-967"))
+        first = sync_subaccount_positions(cols, fin, enabled=["sa_967400d3"], rescan_window_seconds=0)
+        assert first["applied"] == 1
+        # Stamped before the checkpoint (broker fill time), written later.
+        fin["trade_executions"].insert_one(_fill("o-backdated", "600019.SH", "buy", 200, 5.0, 9_500.0, plan_id="p-967"))
+        clock["now"] = 10_100.0
+        result = sync_subaccount_positions(cols, fin, enabled=["sa_967400d3"], rescan_window_seconds=3600)
+        assert result["applied"] == 1
+        assert result["read_from"] < first["checkpoint_after"]
+        row = cols.subaccount_positions.find_one({"subaccount_id": "sa_967400d3", "symbol": "600019.SH"})
+        assert row["shares"] == 200
+        # Re-running with the same window does not double apply.
+        assert sync_subaccount_positions(cols, fin, enabled=["sa_967400d3"], rescan_window_seconds=3600)["applied"] == 0
+    finally:
+        sync_mod.time.time = original

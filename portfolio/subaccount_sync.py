@@ -32,6 +32,12 @@ APPLIED_COLLECTION = "portfolio_subaccount_position_applies"
 CHECKPOINT_ID = "subaccount_position_sync"
 FILL_STATUSES = {"filled", "partial_filled", "partially_filled", "executed"}
 
+# Every run also re-scans this window regardless of the checkpoint. A broker fill
+# stamped before the checkpoint but written after it (late deal report, replayed
+# status) would otherwise be skipped forever; the (subaccount, order_id)
+# idempotency key makes the rescan safe.
+RESCAN_WINDOW_SECONDS = 3 * 24 * 3600
+
 
 def enabled_subaccounts() -> List[str]:
     raw = str(os.getenv("SUBACCOUNT_SYNC_ENABLED") or "").strip()
@@ -189,11 +195,15 @@ def sync_subaccount_positions(
     *,
     enabled: Optional[Iterable[str]] = None,
     since_ts: Optional[float] = None,
+    rescan_window_seconds: Optional[float] = RESCAN_WINDOW_SECONDS,
 ) -> Dict[str, Any]:
     """Replay new fill rows into subaccount positions.
 
     ``enabled`` overrides the env list; pass ``["sa_967400d3"]`` to scope the
-    first rollout. Returns a small audit dict.
+    first rollout. Rows are read from ``min(checkpoint, now - rescan_window)``
+    so a fill whose timestamp predates the checkpoint but was written after it
+    is still applied (idempotency keeps the replay safe). Returns a small audit
+    dict.
     """
     enabled_ids = sorted(set(enabled if enabled is not None else enabled_subaccounts()))
     if not enabled_ids:
@@ -206,10 +216,13 @@ def sync_subaccount_positions(
         app_db = get_app_db()
 
     checkpoint = _load_checkpoint(collections, app_db) if since_ts is None else float(since_ts)
+    read_from = checkpoint
+    if rescan_window_seconds and rescan_window_seconds > 0:
+        read_from = min(checkpoint, time.time() - float(rescan_window_seconds))
     hash_to_sid = _subaccount_by_hash(collections)
     executions = list(
         app_db["trade_executions"].find(
-            {"mode": {"$in": ["live", "manual"]}, "timestamp": {"$gt": checkpoint}},
+            {"mode": {"$in": ["live", "manual"]}, "timestamp": {"$gt": read_from}},
             {"_id": 0},
         )
     )
@@ -260,6 +273,7 @@ def sync_subaccount_positions(
     return {
         "enabled": enabled_ids,
         "checkpoint_before": checkpoint,
+        "read_from": read_from,
         "checkpoint_after": max_ts,
         "applied": applied,
         "skipped_status": skipped_status,

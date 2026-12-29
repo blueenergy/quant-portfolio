@@ -48,6 +48,7 @@ class TradingCollections:
     factor_catalog: Any
     subaccounts: Any = None
     subaccount_positions: Any = None
+    live_snapshots: Any = None
 
 
 def get_mongo_client() -> MongoClient:
@@ -101,6 +102,7 @@ def get_trading_collections(db=None) -> TradingCollections:
         factor_catalog=db["factor_catalog"],
         subaccounts=db["portfolio_subaccounts"],
         subaccount_positions=db["portfolio_subaccount_positions"],
+        live_snapshots=db["portfolio_live_snapshots"],
     )
 
 
