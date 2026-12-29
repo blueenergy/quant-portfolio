@@ -81,6 +81,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Reconcile subaccount positions with the live snapshot")
     parser.add_argument("--subaccount", action="append", default=None, help="subaccount_id (repeatable); default: SUBACCOUNT_SYNC_ENABLED")
     parser.add_argument("--json", action="store_true", help="print only the JSON report")
+    parser.add_argument("--alert", action="store_true", help="send a DingTalk alert on DIFF")
     args = parser.parse_args(argv)
 
     from portfolio.db import get_trading_collections
@@ -116,6 +117,22 @@ def main(argv=None) -> int:
         if report.get("missing_subaccounts"):
             print(f"missing subaccounts: {report['missing_subaccounts']}")
         print("RESULT:", "OK" if report.get("ok") else "DIFF")
+    if args.alert and not report.get("ok"):
+        try:
+            from observability.alerts import send_ops_alert
+
+            lines = []
+            for res in report.get("results", []):
+                if res["ok"]:
+                    continue
+                lines.append(f"- `{res['subaccount_id']}` table={res['table_positions']} snapshot={res['snapshot_positions']}")
+                for d in res["diffs"]:
+                    lines.append(f"   {d['symbol']}: table={d['table']} snapshot={d['snapshot']} diff={d['diff']:+d}")
+            if report.get("missing_subaccounts"):
+                lines.append(f"- missing: {report['missing_subaccounts']}")
+            send_ops_alert("子账户持仓对账不一致", lines or ["no detail"])
+        except Exception:  # noqa: BLE001 - alerting must not change the exit code
+            pass
     return 0 if report.get("ok") else 1
 
 

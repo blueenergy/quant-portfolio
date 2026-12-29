@@ -66,3 +66,24 @@ def test_other_subaccount_rows_are_ignored():
         [{"symbol": "600900.SH", "shares": 3900}],
     )
     assert reconcile_one(cols, SUB)["ok"] is True
+
+
+def test_send_ops_alert_is_a_noop_without_webhook(monkeypatch):
+    """Alert helper never raises and reports False when unconfigured."""
+    from observability.alerts import send_ops_alert
+
+    monkeypatch.delenv("OPS_DINGTALK_WEBHOOK_URL", raising=False)
+    assert send_ops_alert("title", ["line"]) is False
+
+
+def test_reconcile_ok_flag_drives_exit_code_contract():
+    """The ``ok`` flag is what the cron relies on (0 = OK, 1 = DIFF)."""
+    cols = _setup(
+        [{"subaccount_id": "sa_967400d3", "symbol": "600900.SH", "shares": 3900}],
+        [{"symbol": "600900.SH", "shares": 3900}],
+    )
+    assert reconcile_one(cols, SUB)["ok"] is True
+    cols.subaccount_positions.update_one(
+        {"symbol": "600900.SH"}, {"$set": {"shares": 3800}}
+    )
+    assert reconcile_one(cols, SUB)["ok"] is False

@@ -46,3 +46,10 @@
 # Daily paper-trading mark-to-market after EOD market data sync.
 # Writes a daily equity point even on non-rebalance days.
 50 18 * * 1-5 cd /app && python tools/mark_paper_equity.py --as-of-date $(date +\%Y\%m\%d)
+
+# Subaccount position reconcile (dual-write step 3c, 2026-12-29).
+# Compares portfolio_subaccount_positions with the replayed live snapshot for
+# every subaccount in SUBACCOUNT_SYNC_ENABLED and pushes a DingTalk alert on a
+# mismatch (--alert). Runs after the EOD plan generation so the day's fills are
+# in, and is read-only otherwise.
+45 20 * * 1-5 cd /app && python tools/subaccount_reconcile.py --alert
