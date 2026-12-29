@@ -115,13 +115,16 @@ AUTO_PAPER_APPROVE_REVIEWER = "system:paper_auto_shadow"
 AUTO_LIVE_APPROVE_REVIEWER = "system:live_auto_publish"
 
 
+# Statuses that must stay unique per (user, strategy, params_hash, base_date).
+# executed_live is terminal: a force regeneration must be able to add a fresh
+# plan for the same base_date (otherwise the unique index raises E11000 while
+# the old executed row is kept as history).
 UNIQUE_STRATEGY_PLAN_STATUSES = [
     "generated",
     "needs_review",
     "approved",
     "executed_paper",
     "partially_executed",
-    "executed_live",
 ]
 
 
