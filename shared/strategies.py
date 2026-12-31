@@ -52,6 +52,9 @@ PLAN_SNAPSHOT_PARAM_KEYS = PLAN_PARAM_KEYS | {
     # Rebalance no-trade band (operational sizing rule, not lineage identity).
     "rebalance_band_pct",
     "min_trade_amount",
+    # Per-strategy live publish risk gate (vol/ATR caps). Operational only:
+    # it never enters params_hash, so setting it does not fork a lineage.
+    "live_risk_gate",
 }
 
 
