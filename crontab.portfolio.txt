@@ -22,6 +22,14 @@
 # Consumed by the trailing-stop loop in start.portfolio.sh.
 40 19 * * 1-5 cd /app && python tools/enqueue_trailing_stop_monitor.py
 
+# Take-profit scan - 19:45 (weekdays only), after the EOD price sync and the
+# 19:30 auto plan enqueue. Cash-park variants only arm an intraday QMT sell for
+# LIVE venues, so a paper book with take_profit_pct set would otherwise hold to
+# the next rebalance and silently measure a different rule. This writes an
+# ordinary sell plan (plan_type=take_profit_sell) that the paper executor fills
+# at the next open. Idempotent per (lineage, base_date).
+45 19 * * 1-5 cd /app && python tools/run_take_profit_monitor.py
+
 # Process user-requested paper-trading plan generation tasks.
 # Runs as a quiet background loop from start.portfolio.sh to avoid Supercronic
 # info logs on every empty poll.
