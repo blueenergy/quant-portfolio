@@ -62,6 +62,11 @@ GROWTH_CYCLE_PARAMETER_SCHEMA: Dict[str, Dict[str, Any]] = {
     # Excluded from ``PLAN_PARAM_KEYS`` so toggling it never forks the plan lineage;
     # authoritative runtime value lives on ``portfolio_lineage_controls``.
     "trailing_stop_pct": {"type": "number", "min": 0, "max": 1, "nullable": True},
+    # Declared exit policy for the lineage. Unlike ``take_profit_pct`` (a pure
+    # on/off toggle) this IS part of ``PLAN_PARAM_KEYS``: a book that takes
+    # profit at +15% is a different strategy from one that holds to the next
+    # rebalance, so it must fork the lineage hash. Absent = hold-to-rebalance.
+    "exit_policy": {"type": "string", "nullable": True},
     "candidate_pool_enabled": {"type": "boolean"},
     "candidate_pool_multiplier": {"type": "integer", "min": 1},
     "min_buy_lots": {"type": "integer", "min": 1},

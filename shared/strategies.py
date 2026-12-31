@@ -28,6 +28,10 @@ PLAN_PARAM_KEYS = {
     # identity: two plans with different bands are different strategies.
     "holding_buffer_n",
     "entry_vol_cap",
+    # Exit policy is lineage identity: "hold to next rebalance" and "take
+    # profit at +15%" are different strategies and must run as separate books.
+    # Absent on legacy configs, so their hashes are unchanged.
+    "exit_policy",
 }
 
 # Superset used for plan snapshots / display (includes execution tuning fields).

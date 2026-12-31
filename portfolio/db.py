@@ -43,6 +43,7 @@ class TradingCollections:
     strategy_activations: Any
     trailing_stop_runs: Any
     trailing_stop_tasks: Any
+    take_profit_runs: Any
     factor_jobs: Any
     factor_results: Any
     factor_catalog: Any
@@ -97,6 +98,7 @@ def get_trading_collections(db=None) -> TradingCollections:
         strategy_activations=db["portfolio_strategy_activations"],
         trailing_stop_runs=db["portfolio_trailing_stop_runs"],
         trailing_stop_tasks=db["portfolio_trailing_stop_tasks"],
+        take_profit_runs=db["portfolio_take_profit_runs"],
         factor_jobs=db["factor_backtest_jobs"],
         factor_results=db["factor_backtest_results"],
         factor_catalog=db["factor_catalog"],
@@ -241,6 +243,10 @@ def ensure_trading_indexes(collections: Optional[TradingCollections] = None) -> 
     )
     cols.trailing_stop_runs.create_index(
         [("strategy_template_id", ASCENDING), ("params_hash", ASCENDING), ("user_id", ASCENDING), ("created_at", DESCENDING)]
+    )
+    cols.take_profit_runs.create_index([("run_id", ASCENDING)], unique=True)
+    cols.take_profit_runs.create_index(
+        [("strategy_template_id", ASCENDING), ("params_hash", ASCENDING), ("user_id", ASCENDING), ("base_date", ASCENDING)]
     )
     cols.trailing_stop_tasks.create_index([("task_id", ASCENDING)], unique=True)
     cols.trailing_stop_tasks.create_index([("status", ASCENDING), ("created_at", ASCENDING)])

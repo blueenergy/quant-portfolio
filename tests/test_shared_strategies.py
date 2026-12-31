@@ -224,3 +224,20 @@ def test_live_risk_gate_is_snapshot_only_not_lineage():
     # Emitted only when present, so unconfigured strategies keep the same snapshot.
     assert "live_risk_gate" not in normalized_plan_params(base)
     assert normalized_plan_params({**base, "live_risk_gate": gate})["live_risk_gate"] == gate
+
+
+def test_exit_policy_is_lineage_identity():
+    """A declared exit policy forks the book; absent it stays the same lineage."""
+    assert "exit_policy" in PLAN_PARAM_KEYS
+    assert "exit_policy" in PLAN_SNAPSHOT_PARAM_KEYS
+    base = {
+        "universe_index": "csi1000",
+        "score_type": "score_column",
+        "score_column": "model_score",
+        "model_id": "research-csi1000-clean-raw5",
+        "top_n": 20,
+        "rebalance_days": 20,
+    }
+    assert plan_params_hash(base) == plan_params_hash({**base, "take_profit_pct": 0.15})
+    assert plan_params_hash(base) != plan_params_hash({**base, "exit_policy": "tp15"})
+    assert plan_params_hash({**base, "exit_policy": "tp15"}) != plan_params_hash({**base, "exit_policy": "tp20"})
