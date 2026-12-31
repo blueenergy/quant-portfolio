@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import time
 from datetime import datetime
@@ -11,6 +12,8 @@ from pymongo import DESCENDING
 
 from portfolio.db import TradingCollections
 from portfolio.market_data import latest_close_prices_on_or_before
+
+log = logging.getLogger(__name__)
 
 
 def _filled_quantity_from_signal(row: Dict[str, Any]) -> float:
@@ -536,6 +539,47 @@ def _drop_untracked_account_positions(
     return adjusted
 
 
+def subaccount_positions_for_plan(
+    cols: TradingCollections,
+    plan_meta: Dict[str, Any],
+) -> Optional[Dict[str, Dict[str, Any]]]:
+    """Positions recorded in ``portfolio_subaccount_positions`` for this lineage.
+
+    Returns ``None`` when the lineage has no subaccount row or the row is not
+    ``sync_enabled`` -- the caller then falls back to replaying executions.
+    Once a subaccount is onboarded (seeded from broker-verified holdings and
+    kept current by ``subaccount_sync``), the table is the authoritative book:
+    replay only knows fills it has a signal or attribution for, while the table
+    also carries re-classed and manual-carried shares.
+    """
+    subaccounts = getattr(cols, "subaccounts", None)
+    positions_coll = getattr(cols, "subaccount_positions", None)
+    if subaccounts is None or positions_coll is None:
+        return None
+    params_hash = str(plan_meta.get("params_hash") or "")
+    subaccount_id = str(plan_meta.get("subaccount_id") or "").strip()
+    query: Dict[str, Any] = (
+        {"subaccount_id": subaccount_id} if subaccount_id else {"legacy_params_hash": params_hash}
+    )
+    row = subaccounts.find_one(query, {"_id": 0, "subaccount_id": 1, "sync_enabled": 1})
+    if not row or not row.get("sync_enabled"):
+        return None
+    positions: Dict[str, Dict[str, Any]] = {}
+    for pos in positions_coll.find({"subaccount_id": row["subaccount_id"]}, {"_id": 0}):
+        symbol = str(pos.get("symbol") or "").strip()
+        shares = int(pos.get("shares") or 0)
+        if symbol and shares > 0:
+            positions[symbol] = {
+                "symbol": symbol,
+                "name": pos.get("name") or "",
+                "industry": pos.get("industry") or "",
+                "shares": shares,
+                "cost_basis": float(pos.get("avg_cost") or 0.0),
+                "source": "subaccount_positions",
+            }
+    return positions
+
+
 def reconstruct_live_lineage_baseline(
     app_db,
     data_db,
@@ -601,6 +645,25 @@ def reconstruct_live_lineage_baseline(
                     baseline_synced_at = account.get("synced_at")
 
     positions, cash = _replay_live_lineage_positions(executions, initial_capital)
+    table_positions = subaccount_positions_for_plan(cols, plan_meta)
+    positions_source = "replay"
+    if table_positions is not None:
+        # Subaccount table is authoritative for the book; cash stays from the
+        # execution replay until the table carries it (design: positions first).
+        mismatch = sorted(
+            symbol
+            for symbol in set(positions) | set(table_positions)
+            if int(positions.get(symbol, {}).get("shares") or 0)
+            != int(table_positions.get(symbol, {}).get("shares") or 0)
+        )
+        if mismatch:
+            log.warning(
+                "subaccount positions != replay for %s: %s",
+                plan_meta.get("params_hash"),
+                mismatch[:10],
+            )
+        positions = table_positions
+        positions_source = "subaccount_positions"
 
     account_positions_synced = False
     account_position_adjusted_symbols: List[str] = []
@@ -634,6 +697,7 @@ def reconstruct_live_lineage_baseline(
         "baseline_error": baseline_error,
         "account_positions_synced": account_positions_synced,
         "account_position_adjusted_symbols": sorted(set(account_position_adjusted_symbols)),
+        "positions_source": positions_source,
     }
 
 
@@ -690,6 +754,12 @@ def resolve_capital_baseline(
         carried = position_map(paper_snapshot)
         account_positions_synced = False
         adjusted: List[str] = []
+        positions_source = "replay"
+        if not carried:
+            table_positions = subaccount_positions_for_plan(cols, plan_meta)
+            if table_positions is not None:
+                carried = table_positions
+                positions_source = "subaccount_positions"
         if not carried and securities_account_id:
             executions = _live_lineage_executions(app_db, cols, plan_meta)
             if executions:
@@ -707,6 +777,7 @@ def resolve_capital_baseline(
             "equity": initial_capital,
             "capital_basis": CAPITAL_BASIS_FIXED_NOTIONAL,
             "source": "fixed_notional_positions" if carried else "fixed_notional",
+            "positions_source": positions_source,
             "securities_account_id": securities_account_id,
             "baseline_synced_at": None,
             "account_positions_synced": account_positions_synced,

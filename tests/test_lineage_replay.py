@@ -98,3 +98,58 @@ def test_merge_is_idempotent_on_synthetic_rows():
     once = _merge_attributed_executions(executions, attributed, "h1")
     twice = _merge_attributed_executions(once, attributed, "h1")
     assert len(once) == len(twice) == 1
+
+
+class _SubCols(_Cols):
+    def __init__(self, db, subaccounts=None, positions=None):
+        super().__init__(db)
+        self.subaccounts = db["portfolio_subaccounts"]
+        self.subaccount_positions = db["portfolio_subaccount_positions"]
+        if subaccounts:
+            db["portfolio_subaccounts"].insert_many(subaccounts)
+        if positions:
+            db["portfolio_subaccount_positions"].insert_many(positions)
+
+
+def test_subaccount_positions_win_over_replay():
+    """sync_enabled subaccount: the table is authoritative for the book."""
+    from portfolio.lineage import subaccount_positions_for_plan
+
+    db = mongomock.MongoClient()["quant_trading"]
+    cols = _SubCols(
+        db,
+        subaccounts=[{"subaccount_id": "sa_a", "legacy_params_hash": "h1", "sync_enabled": True}],
+        positions=[
+            {"subaccount_id": "sa_a", "symbol": "600900.SH", "shares": 3900, "avg_cost": 30.9},
+            {"subaccount_id": "sa_a", "symbol": "600019.SH", "shares": 0, "avg_cost": 0.0},
+        ],
+    )
+    out = subaccount_positions_for_plan(cols, {"params_hash": "h1", "user_id": "u1"})
+    assert set(out) == {"600900.SH"}
+    assert out["600900.SH"]["shares"] == 3900
+    assert out["600900.SH"]["source"] == "subaccount_positions"
+
+
+def test_subaccount_not_enabled_falls_back_to_replay():
+    from portfolio.lineage import subaccount_positions_for_plan
+
+    db = mongomock.MongoClient()["quant_trading"]
+    cols = _SubCols(
+        db,
+        subaccounts=[{"subaccount_id": "sa_b", "legacy_params_hash": "h1"}],
+        positions=[{"subaccount_id": "sa_b", "symbol": "600900.SH", "shares": 100, "avg_cost": 1.0}],
+    )
+    assert subaccount_positions_for_plan(cols, {"params_hash": "h1"}) is None
+
+
+def test_subaccount_resolved_by_subaccount_id_when_present():
+    from portfolio.lineage import subaccount_positions_for_plan
+
+    db = mongomock.MongoClient()["quant_trading"]
+    cols = _SubCols(
+        db,
+        subaccounts=[{"subaccount_id": "sa_c", "legacy_params_hash": "other", "sync_enabled": True}],
+        positions=[{"subaccount_id": "sa_c", "symbol": "000001.SZ", "shares": 10000, "avg_cost": 12.0}],
+    )
+    out = subaccount_positions_for_plan(cols, {"subaccount_id": "sa_c", "params_hash": "h1"})
+    assert out["000001.SZ"]["shares"] == 10000
