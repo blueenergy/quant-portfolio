@@ -229,18 +229,40 @@ def _plan_has_live_signals(app_db, *, plan_id: str, user_id: Optional[str] = Non
     return bool(app_db["trade_signals"].find_one(query, {"_id": 0, "plan_id": 1}))
 
 
+_UNFILLED_TERMINAL_STATUSES = {"cancelled", "canceled", "rejected", "failed", "expired"}
+_NON_FILL_STATUSES = _UNFILLED_TERMINAL_STATUSES | {
+    "pending",
+    "submitted",
+    "accepted",
+    "partially_submitted",
+    "retry",
+    "waiting",
+}
+
+
 def _execution_fill_quantity(execution: Dict[str, Any]) -> float:
-    for key in ("filled_size", "quantity", "filled_qty"):
-        raw = execution.get(key)
-        if raw is None:
-            continue
-        try:
-            qty = float(raw)
-        except (TypeError, ValueError):
-            continue
-        if qty > 0:
-            return qty
-    return 0.0
+    """Filled quantity for one execution row; 0 when it never filled.
+
+    An explicit ``filled_size``/``filled_qty`` key wins even when it is 0: a
+    cancelled order carries ``size`` (the ordered quantity) next to
+    ``filled_size: 0``, and falling back to ``size`` inflated the replayed book
+    with shares that were never bought (2026-12-31: phantom 002827 3400 and
+    688048 368 from cancelled orders). ``quantity``/``size`` are only read for
+    legacy rows that predate the fill fields, and never for a non-fill status.
+    """
+    for key in ("filled_size", "filled_qty"):
+        if execution.get(key) is not None:
+            try:
+                return float(execution[key])
+            except (TypeError, ValueError):
+                continue
+    status = str(execution.get("status") or "").strip().lower()
+    if status in _NON_FILL_STATUSES:
+        return 0.0
+    try:
+        return float(execution.get("quantity") or execution.get("size") or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def _lineage_has_live_fills(app_db, cols: TradingCollections, plan_meta: Dict[str, Any]) -> bool:
@@ -293,7 +315,7 @@ def _reconstruct_symbol_position(trades: List[Dict[str, Any]]) -> Dict[str, Any]
         side = (trade.get("side") or trade.get("action") or "").upper()
         if side not in ("BUY", "SELL"):
             continue
-        raw_qty = trade.get("filled_size") or trade.get("quantity") or trade.get("size") or 0
+        raw_qty = _execution_fill_quantity(trade)
         raw_price = (
             trade.get("filled_price") or trade.get("traded_price") or trade.get("avg_price") or trade.get("price") or trade.get("target_price") or 0.0
         )
@@ -359,15 +381,109 @@ def _live_lineage_securities_account_id(app_db, cols: TradingCollections, plan_m
 
 
 def _live_lineage_executions(app_db, cols: TradingCollections, plan_meta: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Live fills belonging to this lineage, including attributed off-cycle ones.
+
+    Signals only cover fills the lineage itself issued. Corrections recorded
+    through ``book_attribution`` (off-cycle sells, external manual records,
+    re-classed buys) carry no signal, and the replay used to drop them: 0667's
+    12-29 liquidation stayed in its book, and any manual fix on a live
+    subaccount would have been invisible to plan generation. The API's snapshot
+    path folds these in since 08fbb0c; this mirrors it.
+    """
     signals = _lineage_live_signals(app_db, cols, plan_meta)
     order_ids = [row.get("order_id") for row in signals if row.get("order_id")]
-    if not order_ids:
-        return []
     user_id = plan_meta.get("user_id")
-    executions = list(app_db["trade_executions"].find({"order_id": {"$in": order_ids}}))
-    if user_id:
-        executions = [row for row in executions if row.get("user_id") in (None, user_id)]
+    executions: List[Dict[str, Any]] = []
+    if order_ids:
+        executions = list(app_db["trade_executions"].find({"order_id": {"$in": order_ids}}))
+        if user_id:
+            executions = [row for row in executions if row.get("user_id") in (None, user_id)]
+    params_hash = str(plan_meta.get("params_hash") or "")
+    if params_hash:
+        attributed = list(
+            app_db["trade_executions"].find({"book_attribution.params_hash": params_hash})
+        )
+        if user_id:
+            attributed = [row for row in attributed if row.get("user_id") in (None, user_id)]
+        if attributed:
+            executions = _merge_attributed_executions(executions, attributed, params_hash)
     return executions
+
+
+def _attribution_entry(execution: Dict[str, Any], params_hash: str) -> Optional[Dict[str, Any]]:
+    for entry in execution.get("book_attribution") or []:
+        if isinstance(entry, dict) and str(entry.get("params_hash") or "") == params_hash:
+            return entry
+    return None
+
+
+def _merge_attributed_executions(
+    executions: List[Dict[str, Any]],
+    attributed: List[Dict[str, Any]],
+    params_hash: str,
+) -> List[Dict[str, Any]]:
+    """Fold ``book_attribution`` fills into the lineage's replay input.
+
+    A fill the lineage issued keeps one row, clipped to its attributed size; a
+    fill issued elsewhere becomes a synthetic row under ``<order>#book:<hash>``
+    so ``_group_executions_by_order`` never merges it with the account-level
+    order. Rows already carrying that synthetic id are skipped, so re-running
+    over an already-merged list cannot double count.
+    """
+    if not attributed or not params_hash:
+        return executions
+    out = list(executions)
+    by_order = {str(row.get("order_id") or ""): row for row in out if row.get("order_id")}
+    seen: set = set()
+    for execution in attributed:
+        order_id = str(execution.get("order_id") or "")
+        synthetic_id = f"{order_id}#book:{params_hash}" if order_id else ""
+        if synthetic_id and synthetic_id in by_order:
+            continue
+        if order_id and order_id in seen:
+            continue
+        if order_id:
+            seen.add(order_id)
+        entry = _attribution_entry(execution, params_hash)
+        if entry is None:
+            continue
+        try:
+            # ``shares`` is the key the 2026-12-29 manual backfills used.
+            size = int(entry.get("filled_size") or entry.get("size") or entry.get("shares") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        if size <= 0:
+            continue
+        if order_id and order_id in by_order:
+            row = dict(by_order[order_id])
+            row["filled_size"] = size
+            row["filled_qty"] = size
+            row["quantity"] = size
+            by_order[order_id] = row
+            for index, existing in enumerate(out):
+                if str(existing.get("order_id") or "") == order_id:
+                    out[index] = row
+                    break
+            continue
+        symbol = str(execution.get("symbol") or "")
+        if not symbol:
+            continue
+        synthetic = dict(execution)
+        synthetic.update(
+            {
+                "order_id": synthetic_id or f"attr:{params_hash}:{symbol}:{execution.get('timestamp')}",
+                "original_order_id": order_id or None,
+                "plan_id": str(entry.get("lineage_plan_id") or execution.get("plan_id") or ""),
+                "book_attribution": [dict(entry)],
+                "filled_size": size,
+                "filled_qty": size,
+                "quantity": size,
+            }
+        )
+        if synthetic.get("filled_price") is None:
+            synthetic["filled_price"] = synthetic.get("avg_price") or synthetic.get("price")
+        out.append(synthetic)
+    return out
 
 
 def _replay_live_lineage_positions(
