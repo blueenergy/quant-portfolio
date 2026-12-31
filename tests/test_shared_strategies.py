@@ -206,3 +206,21 @@ def test_auto_task_override_keeps_lineage_hash_across_preset_substitution():
 
     assert plan_params_hash(effective_strategy_config(template, fallback, forwarded, exact_override=True)) == expected
     assert plan_params_hash(effective_strategy_config(template, fallback, forwarded)) != expected
+
+
+def test_live_risk_gate_is_snapshot_only_not_lineage():
+    assert "live_risk_gate" in PLAN_SNAPSHOT_PARAM_KEYS
+    assert "live_risk_gate" not in PLAN_PARAM_KEYS
+
+    base = {
+        "universe_index": "csi1000",
+        "score_type": "score_column",
+        "top_n": 20,
+        "rebalance_days": 20,
+    }
+    gate = {"vol_20d_annual_max": 1.5}
+    # Operational only: setting a gate must not fork the lineage hash.
+    assert plan_params_hash({**base, "live_risk_gate": gate}) == plan_params_hash(base)
+    # Emitted only when present, so unconfigured strategies keep the same snapshot.
+    assert "live_risk_gate" not in normalized_plan_params(base)
+    assert normalized_plan_params({**base, "live_risk_gate": gate})["live_risk_gate"] == gate
