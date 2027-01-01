@@ -27,17 +27,13 @@ from pymongo import DESCENDING
 
 from portfolio.calendar import next_trading_date, normalize_date
 from portfolio.constants import (
-    AUTO_LIVE_APPROVE_REVIEWER,
     AUTO_PAPER_APPROVE_REVIEWER,
-    LIVE_EXECUTION_MODE_AUTO_PUBLISH,
-    LIVE_EXECUTION_MODE_MANUAL_REVIEW,
     PAPER_EXECUTION_MODE_AUTO_SHADOW,
     PAPER_EXECUTION_MODE_MANUAL_REVIEW,
     RECORD_KIND_TRADE_PLAN,
 )
 from portfolio.db import TradingCollections, ensure_trading_indexes
 from portfolio.lineage import get_lineage_control, latest_position_snapshot
-from portfolio.market_data import latest_close_prices_on_or_before
 from portfolio.strategies import build_user_plan_id, load_strategy_config, strategy_display_name
 from portfolio.take_profit import (
     LINEAGE_TAKE_PROFIT_FIELD,
@@ -102,19 +98,29 @@ def run_take_profit_monitor(
     user_id: str,
     base_date: str,
     params_override: Optional[Dict[str, Any]] = None,
-    price_fetcher: Optional[Any] = None,
     generate_sell_plan: bool = True,
 ) -> Dict[str, Any]:
-    """Daily, idempotent take-profit scan for one lineage."""
+    """Arm take-profit limit orders for every paper position (one run per day).
+
+    This mirrors the live QMT conditional order: a sell limit at
+    ``cost_basis * (1 + pct)`` that fills when the price touches it. Live
+    already arms that order in ``quantTrader`` right after the BUY fills, so
+    this monitor only runs for **paper** venues — otherwise a live book would
+    get a second, duplicate sell plan.
+    """
     ensure_trading_indexes(collections)
     base_date = normalize_date(base_date) or base_date
+    control = get_lineage_control(collections, strategy_template_id, params_hash, user_id) or {}
+    if str(control.get("execution_venue") or "paper") != "paper":
+        return {"skipped": True, "reason": "live_venue_uses_qmt_conditional"}
+
     existing = collections.take_profit_runs.find_one(
         {
             "strategy_template_id": strategy_template_id,
             "params_hash": params_hash,
             "user_id": user_id,
             "base_date": base_date,
-            "status": "completed",
+            "status": {"$in": ["completed", "armed"]},
         },
         {"_id": 0, "run_id": 1},
     )
@@ -138,31 +144,26 @@ def run_take_profit_monitor(
     if not positions:
         return {"skipped": True, "reason": "no_positions"}
 
-    symbols = [str(row.get("symbol") or "") for row in positions if row.get("symbol")]
-    if price_fetcher is not None:
-        close_prices, price_dates = price_fetcher(data_db, symbols, base_date)
-    else:
-        close_prices, price_dates = latest_close_prices_on_or_before(data_db, symbols, base_date)
-
-    items: List[Dict[str, Any]] = []
-    triggered: List[str] = []
+    armed: List[Dict[str, Any]] = []
+    skipped_reasons: Dict[str, str] = {}
     for row in positions:
         symbol = str(row.get("symbol") or "")
         if not symbol:
             continue
-        result = check_take_profit_position(
-            symbol=symbol,
-            shares=int(row.get("shares", 0) or 0),
-            cost_basis=row.get("cost_basis"),
-            close=close_prices.get(symbol),
-            take_profit_pct=take_profit_pct,
+        cost = _to_float(row.get("cost_basis"))
+        if cost is None:
+            skipped_reasons[symbol] = "missing_cost_basis"
+            continue
+        armed.append(
+            {
+                "symbol": symbol,
+                "name": row.get("name", ""),
+                "industry": row.get("industry", ""),
+                "shares": int(row.get("shares", 0) or 0),
+                "cost_basis": cost,
+                "limit_price": round(cost * (1.0 + take_profit_pct), 2),
+            }
         )
-        result["name"] = row.get("name", "")
-        result["industry"] = row.get("industry", "")
-        result["price_trade_date"] = price_dates.get(symbol)
-        items.append(result)
-        if result.get("triggered"):
-            triggered.append(symbol)
 
     now = datetime.utcnow()
     run_doc: Dict[str, Any] = {
@@ -173,16 +174,16 @@ def run_take_profit_monitor(
         "params_override": dict(params_override or {}),
         "base_date": base_date,
         "take_profit_pct": take_profit_pct,
-        "positions_checked": len(items),
-        "triggered_symbols": triggered,
-        "checked": items,
-        "status": "completed" if not generate_sell_plan or not triggered else "running",
+        "positions_checked": len(positions),
+        "armed_symbols": [item["symbol"] for item in armed],
+        "skipped_reasons": skipped_reasons,
+        "status": "armed" if (generate_sell_plan and armed) else "completed",
         "sell_plan_id": None,
         "created_at": now,
         "updated_at": now,
     }
     collections.take_profit_runs.insert_one(dict(run_doc))
-    if not generate_sell_plan or not triggered:
+    if not generate_sell_plan or not armed:
         return run_doc
 
     config = dict(load_strategy_config(collections, strategy_template_id))
@@ -191,7 +192,7 @@ def run_take_profit_monitor(
             collections,
             data_db,
             run_doc=run_doc,
-            positions=positions,
+            armed=armed,
             config=config,
         )
     except Exception as exc:  # noqa: BLE001
@@ -202,17 +203,42 @@ def run_take_profit_monitor(
         raise
     collections.take_profit_runs.update_one(
         {"run_id": run_doc["run_id"]},
-        {
-            "$set": {
-                "status": "completed",
-                "sell_plan_id": plan_doc.get("plan_id"),
-                "updated_at": datetime.utcnow(),
-            }
-        },
+        {"$set": {"status": "completed", "sell_plan_id": plan_doc.get("plan_id"), "updated_at": datetime.utcnow()}},
     )
     run_doc["sell_plan_id"] = plan_doc.get("plan_id")
     run_doc["status"] = "completed"
     return run_doc
+
+
+def _rebalance_sell_symbols(
+    collections: TradingCollections,
+    *,
+    strategy_template_id: str,
+    params_hash: str,
+    user_id: str,
+    execute_date: str,
+) -> set:
+    """Names a same-day rebalance plans to sell; the limit order must not touch them."""
+    plans = list(
+        collections.trade_plans.find(
+            {
+                "strategy_template_id": strategy_template_id,
+                "params_hash": params_hash,
+                "user_id": user_id,
+                "plan_type": "rebalance",
+                "execute_date": execute_date,
+            },
+            {"_id": 0, "plan_id": 1},
+        )
+    )
+    plan_ids = [str(plan.get("plan_id")) for plan in plans if plan.get("plan_id")]
+    if not plan_ids:
+        return set()
+    rows = collections.trade_plan_items.find(
+        {"plan_id": {"$in": plan_ids}},
+        {"_id": 0, "symbol": 1, "delta_shares": 1},
+    )
+    return {str(row.get("symbol")) for row in rows if int(row.get("delta_shares", 0) or 0) < 0}
 
 
 def generate_take_profit_sell_plan(
@@ -220,15 +246,14 @@ def generate_take_profit_sell_plan(
     data_db,
     *,
     run_doc: Mapping[str, Any],
-    positions: Any,
+    armed: Any,
     config: Mapping[str, Any],
 ) -> Dict[str, Any]:
-    """Materialise the triggered sells as a normal sell plan (next open)."""
+    """Materialise the armed limits as a limit sell plan for the next session."""
     base_date = normalize_date(run_doc.get("base_date")) or str(run_doc.get("base_date") or "")
     strategy_template_id = str(run_doc.get("strategy_template_id") or "")
     params_hash = str(run_doc.get("params_hash") or "")
     user_id = str(run_doc.get("user_id") or "")
-    triggered = {str(symbol) for symbol in (run_doc.get("triggered_symbols") or []) if symbol}
     execute_date = next_trading_date(data_db, base_date)
     if not execute_date:
         raise ValueError(f"No next trading date after {base_date} for take-profit sell plan")
@@ -246,20 +271,23 @@ def generate_take_profit_sell_plan(
     )
     if existing:
         existing_plan_id = str(existing.get("plan_id") or "")
-        item_count = (
-            collections.trade_plan_items.count_documents({"plan_id": existing_plan_id})
-            if existing_plan_id
-            else 0
-        )
-        if item_count > 0:
+        if existing_plan_id and collections.trade_plan_items.count_documents({"plan_id": existing_plan_id}) > 0:
             return existing
         if existing_plan_id:
             collections.trade_plans.delete_one({"plan_id": existing_plan_id})
             collections.trade_plan_items.delete_many({"plan_id": existing_plan_id})
 
-    position_by_symbol = {str(row.get("symbol")): row for row in positions if row.get("symbol")}
-    symbols = sorted(triggered)
-    close_prices, price_dates = latest_close_prices_on_or_before(data_db, symbols, base_date)
+    skip = _rebalance_sell_symbols(
+        collections,
+        strategy_template_id=strategy_template_id,
+        params_hash=params_hash,
+        user_id=user_id,
+        execute_date=execute_date,
+    )
+    armed_rows = [row for row in armed if str(row.get("symbol")) not in skip and int(row.get("shares", 0) or 0) > 0]
+    if not armed_rows:
+        raise ValueError("take-profit sell plan has no armable positions")
+
     template = dict(load_strategy_config(collections, strategy_template_id))
     plan_id = (
         f"{build_user_plan_id(strategy_template_id, base_date, user_id, params_hash)}"
@@ -267,48 +295,32 @@ def generate_take_profit_sell_plan(
     )
     now = datetime.utcnow()
     items: List[Dict[str, Any]] = []
-    sell_amount = 0.0
-    for rank, symbol in enumerate(symbols, start=1):
-        pos = position_by_symbol.get(symbol) or {}
-        shares = int(pos.get("shares", 0) or 0)
-        if shares <= 0:
-            continue
-        price = close_prices.get(symbol)
-        amount = shares * float(price or 0)
-        sell_amount += amount
+    notional = 0.0
+    for rank, row in enumerate(sorted(armed_rows, key=lambda r: str(r.get("symbol"))), start=1):
+        shares = int(row.get("shares", 0) or 0)
+        limit_price = float(row.get("limit_price") or 0)
+        notional += shares * limit_price
         items.append(
             {
                 "plan_id": plan_id,
                 "user_id": user_id,
                 "rank": rank,
-                "symbol": symbol,
-                "name": pos.get("name", ""),
-                "industry": pos.get("industry", ""),
+                "symbol": str(row.get("symbol")),
+                "name": row.get("name", ""),
+                "industry": row.get("industry", ""),
                 "action": "sell",
                 "current_shares": shares,
                 "target_shares": 0,
                 "delta_shares": -shares,
-                "estimated_price": price,
-                "price_trade_date": price_dates.get(symbol),
+                "estimated_price": limit_price,
+                "limit_price": limit_price,
+                "price_trade_date": base_date,
                 "blockers": [],
             }
         )
-    if not items:
-        raise ValueError("take-profit sell plan has no sellable positions")
 
     paper_execution_mode = str(config.get("paper_execution_mode") or PAPER_EXECUTION_MODE_MANUAL_REVIEW)
     auto_shadow = paper_execution_mode == PAPER_EXECUTION_MODE_AUTO_SHADOW
-    control = get_lineage_control(collections, strategy_template_id, params_hash, user_id)
-    live_execution_mode = str(
-        control.get("live_execution_mode")
-        or config.get("live_execution_mode")
-        or LIVE_EXECUTION_MODE_MANUAL_REVIEW
-    )
-    live_auto_publish = (
-        str(control.get("execution_venue") or "") == "live"
-        and not bool(control.get("paused"))
-        and live_execution_mode == LIVE_EXECUTION_MODE_AUTO_PUBLISH
-    )
     plan_doc = {
         "plan_id": plan_id,
         "strategy_template_id": strategy_template_id,
@@ -329,7 +341,6 @@ def generate_take_profit_sell_plan(
         "executable": True,
         "non_executable_reason": None,
         "paper_execution_mode": paper_execution_mode,
-        "live_execution_mode": live_execution_mode,
         "status": "generated",
         "reviewer": None,
         "approved_at": None,
@@ -342,9 +353,11 @@ def generate_take_profit_sell_plan(
             "buy_count": 0,
             "sell_count": len(items),
             "hold_count": 0,
-            "estimated_sell_amount": sell_amount,
-            "estimated_turnover": sell_amount,
-            "take_profit_triggered_symbols": symbols,
+            "estimated_sell_amount": notional,
+            "estimated_turnover": 0.0,
+            "take_profit_armed_symbols": [item["symbol"] for item in items],
+            "take_profit_skipped_rebalance_sells": sorted(skip),
+            "limit_order": True,
         },
         "created_at": now,
         "updated_at": now,
@@ -352,16 +365,13 @@ def generate_take_profit_sell_plan(
     collections.trade_plans.insert_one(plan_doc)
     try:
         collections.trade_plan_items.insert_many(items)
-        final_status = "approved" if (auto_shadow or live_auto_publish) else "needs_review"
-        status_update: Dict[str, Any] = {"status": final_status, "updated_at": datetime.utcnow()}
+        status = "approved" if auto_shadow else "needs_review"
+        update: Dict[str, Any] = {"status": status, "updated_at": datetime.utcnow()}
         if auto_shadow:
-            status_update["reviewer"] = AUTO_PAPER_APPROVE_REVIEWER
-            status_update["approved_at"] = datetime.utcnow()
-        elif live_auto_publish:
-            status_update["reviewer"] = AUTO_LIVE_APPROVE_REVIEWER
-            status_update["approved_at"] = datetime.utcnow()
-        collections.trade_plans.update_one({"plan_id": plan_id}, {"$set": status_update})
-        plan_doc.update(status_update)
+            update["reviewer"] = AUTO_PAPER_APPROVE_REVIEWER
+            update["approved_at"] = datetime.utcnow()
+        collections.trade_plans.update_one({"plan_id": plan_id}, {"$set": update})
+        plan_doc.update(update)
     except Exception:
         collections.trade_plan_items.delete_many({"plan_id": plan_id})
         collections.trade_plans.delete_one({"plan_id": plan_id})

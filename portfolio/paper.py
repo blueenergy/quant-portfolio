@@ -19,6 +19,35 @@ from portfolio.lineage import (
 from portfolio.market_data import latest_close_prices_on_or_before, latest_prices, paper_execution_prices
 from portfolio.strategies import plan_params_hash
 
+#: Plan types whose sell items are limit orders (``limit_price`` on the item)
+#: rather than market-at-open sells. Take-profit is the only one today: it
+#: mirrors the live QMT conditional order (armed at cost * (1 + pct), fires
+#: when the price touches). Filled from the same day's daily bar:
+#: open >= limit -> fill at open, else high >= limit -> fill at limit,
+#: otherwise the item expires unfilled and is re-armed by the evening scan.
+LIMIT_PLAN_TYPES = {"take_profit_sell"}
+
+
+def _limit_sell_quotes(data_db, symbols, execute_date: str):
+    """(opens, highs) for limit-order fills; missing entries mean no bar."""
+    if not symbols:
+        return {}, {}
+    return (
+        latest_prices(data_db, symbols, execute_date, "open", strict=True),
+        latest_prices(data_db, symbols, execute_date, "high", strict=True),
+    )
+
+
+def _limit_sell_fill_price(limit: float, open_price, high_price):
+    """Return (price, source) or (None, reason) for one daily-bar limit sell."""
+    if open_price is not None and open_price >= limit:
+        return float(open_price), "open"
+    if high_price is not None and high_price >= limit:
+        return float(limit), "limit"
+    if open_price is None and high_price is None:
+        return None, "missing_price"
+    return None, "limit_not_touched"
+
 
 def sync_paper_executed_plan_statuses(
     collections: TradingCollections,
@@ -116,21 +145,57 @@ def apply_paper_trade_plan(
         items_by_symbol,
         allow_close_fallback=allow_close_fallback,
     )
+    limit_symbols = [str(item["symbol"]) for item in items if item.get("symbol") and item.get("limit_price") is not None]
+    market_symbols = [symbol for symbol in symbols if symbol not in set(limit_symbols)]
     if not allow_close_fallback:
-        missing_open = [symbol for symbol in symbols if price_sources.get(symbol) != "open"]
+        # Limit items never need the official open: an untouched limit simply
+        # stays unfilled. Only market-at-open items must wait for it.
+        missing_open = [symbol for symbol in market_symbols if price_sources.get(symbol) != "open"]
         if missing_open:
             raise ValueError(
                 f"Plan {plan_id} has {len(missing_open)} symbols without an official open "
                 f"price on {execute_date}: {', '.join(missing_open[:10])}"
             )
+    limit_opens, limit_highs = _limit_sell_quotes(data_db, sorted(set(limit_symbols)), execute_date)
     executions = []
     partial = False
+    limit_unfilled = 0
+    limit_filled = 0
     now = datetime.utcnow()
 
     for item in items:
         symbol = item.get("symbol")
         delta = int(item.get("delta_shares", 0) or 0)
         if not symbol or delta == 0:
+            continue
+        if item.get("limit_price") is not None and delta < 0:
+            limit = float(item["limit_price"])
+            fill_price, fill_source = _limit_sell_fill_price(
+                limit, limit_opens.get(symbol), limit_highs.get(symbol)
+            )
+            if fill_price is None:
+                limit_unfilled += 1
+                executions.append(
+                    _execution_doc(plan, item, "unfilled", 0, limit, 0, f"limit_sell_{fill_source}", now,
+                                   price_source=fill_source)
+                )
+                continue
+            limit_filled += 1
+            current = positions.get(
+                symbol, {"symbol": symbol, "name": item.get("name", ""), "industry": item.get("industry", ""), "shares": 0, "cost_basis": 0.0}
+            )
+            quantity = min(abs(delta), int(current.get("shares", 0) or 0))
+            amount = quantity * fill_price
+            cash += amount
+            current["shares"] = int(current.get("shares", 0) or 0) - quantity
+            executions.append(
+                _execution_doc(plan, item, "sell", quantity, fill_price, amount, None, now,
+                               price_source=fill_source, price_trade_date=execute_date)
+            )
+            if int(current.get("shares", 0) or 0) > 0:
+                positions[symbol] = current
+            elif symbol in positions:
+                del positions[symbol]
             continue
         price = prices.get(symbol)
         if not price:
@@ -235,6 +300,22 @@ def apply_paper_trade_plan(
         cols.paper_executions.delete_many({"plan_id": plan_id})
     if executions:
         cols.paper_executions.insert_many(executions)
+    if limit_symbols and limit_filled == 0 and limit_unfilled > 0 and not partial:
+        # A limit plan whose orders were all untouched: nothing moved, so do
+        # not write a duplicate position/equity point. The evening scan arms a
+        # fresh set tomorrow.
+        cols.trade_plans.update_one(
+            {"plan_id": plan_id}, {"$set": {"status": "expired_no_fill", "paper_executed_at": now}}
+        )
+        return {
+            "plan_id": plan_id,
+            "status": "expired_no_fill",
+            "executions": executions,
+            "position_snapshot": None,
+            "inherited_from_plan_id": inherited_snapshot.get("plan_id"),
+            "inherited_from_as_of_date": inherited_snapshot.get("as_of_date"),
+            "inherited_equity": inherited_equity,
+        }
     position_query = {"plan_id": plan_id, "as_of_date": execute_date}
     equity_query = {"plan_id": plan_id, "date": execute_date}
     if params_hash:
@@ -296,12 +377,15 @@ def apply_approved_paper_plans(
     if strategy_template_id:
         query["strategy_template_id"] = strategy_template_id
     plans = list(cols.trade_plans.find(query, {"_id": 0}))
+    _PLAN_TYPE_ORDER = {"trailing_stop_sell": 0, "rebalance": 1, "take_profit_sell": 2}
     plans.sort(
         key=lambda plan: (
             normalize_date(plan.get("execute_date")) or "",
             str(plan.get("base_date") or ""),
-            # Trailing-stop sells clear names before same-day rebalance rebuilds.
-            0 if plan.get("plan_type") == "trailing_stop_sell" else 1,
+            # Trailing-stop sells clear names before same-day rebalance rebuilds;
+            # take-profit limit orders run last so they never shrink the book a
+            # same-day rebalance is sizing against.
+            _PLAN_TYPE_ORDER.get(plan.get("plan_type"), 1),
             str(plan.get("created_at") or ""),
         )
     )
@@ -314,7 +398,7 @@ def apply_approved_paper_plans(
             break
         plan_id = plan.get("plan_id")
         plan_execute_date = normalize_date(plan.get("execute_date"))
-        if plan.get("plan_type") not in {"rebalance", "trailing_stop_sell"}:
+        if plan.get("plan_type") not in {"rebalance", "trailing_stop_sell", *LIMIT_PLAN_TYPES}:
             skipped.append({"plan_id": plan_id, "reason": "not_executable_plan_type"})
             continue
         if plan_execute_date and plan_execute_date != target_date:
@@ -346,7 +430,8 @@ def apply_approved_paper_plans(
             if symbols
             else ({}, {}, {})
         )
-        missing = [symbol for symbol in symbols if symbol not in prices]
+        is_limit_plan = plan.get("plan_type") in LIMIT_PLAN_TYPES
+        missing = [] if is_limit_plan else [symbol for symbol in symbols if symbol not in prices]
         if missing:
             reason = "missing_execution_price"
             if not allow_close_fallback:
@@ -363,7 +448,7 @@ def apply_approved_paper_plans(
                 }
             )
             continue
-        if not allow_close_fallback:
+        if not allow_close_fallback and not is_limit_plan:
             # A price can be present yet still not the official open only if a
             # caller passed a shared price map; keep the audit honest.
             not_open = [symbol for symbol in symbols if price_sources.get(symbol) != "open"]

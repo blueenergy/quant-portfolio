@@ -91,10 +91,10 @@ def main() -> int:
             elif res.get("skipped"):
                 print(f"[skip] {row.get('params_hash')} {res.get('reason')}")
             else:
-                trig = res.get("triggered_symbols") or []
+                armed = res.get("armed_symbols") or []
                 print(
                     f"[ok] {row.get('params_hash')} checked={res.get('positions_checked')} "
-                    f"triggered={len(trig)} plan={res.get('sell_plan_id')}"
+                    f"armed={len(armed)} plan={res.get('sell_plan_id')}"
                 )
     return 0
 
