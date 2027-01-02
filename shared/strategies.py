@@ -59,6 +59,8 @@ PLAN_SNAPSHOT_PARAM_KEYS = PLAN_PARAM_KEYS | {
     # Per-strategy live publish risk gate (vol/ATR caps). Operational only:
     # it never enters params_hash, so setting it does not fork a lineage.
     "live_risk_gate",
+    # 执行窗口（流动性分档延迟买入）。同 live_risk_gate：操作参数，不进 params_hash。
+    "execution_window",
 }
 
 
